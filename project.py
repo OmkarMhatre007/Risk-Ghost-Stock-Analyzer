@@ -6,6 +6,7 @@ homogeneous risk decomposition and the Almgren-Chriss square-root impact heurist
 Uses online market data via yfinance without hardcoded universe restrictions or offline CSV fallbacks.
 """
 
+import argparse
 from pathlib import Path
 import sys
 import warnings
@@ -19,12 +20,13 @@ ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-try:
-    from src.data_provider import fetch_historical_prices_and_volumes
-    from src.portfolio_manager import analyze_portfolio, parse_portfolio_csv
-except ImportError:
-    from data_provider import fetch_historical_prices_and_volumes
-    from portfolio_manager import analyze_portfolio, parse_portfolio_csv
+from src.data_provider import (
+    CRISIS_PRESETS,
+    DEFAULT_ADV_WINDOW,
+    DEFAULT_LOOKBACK_PERIOD,
+    fetch_historical_prices_and_volumes,
+)
+from src.portfolio_manager import analyze_portfolio, parse_portfolio_csv
 
 DEFAULT_DATA_DIR = ROOT_DIR / "data"
 DEFAULT_PORTFOLIO_PATH = DEFAULT_DATA_DIR / "portfolio.csv"
@@ -50,7 +52,7 @@ CONVENIENCE_ALIASES = {
 STOCK_MAP = CONVENIENCE_ALIASES
 
 
-def load_portfolio(filepath: str | Path = None) -> tuple[list[str], list[str], list[float]]:
+def load_portfolio(filepath: str | Path | None = None) -> tuple[list[str], list[str], list[float]]:
     """
     Loads portfolio holdings from CSV.
     Accepts direct tickers or common company names.
@@ -85,7 +87,12 @@ def load_portfolio(filepath: str | Path = None) -> tuple[list[str], list[str], l
     return stock_names, tickers, shares
 
 
-def load_data(tickers: list[str], period: str = "60d") -> tuple[pd.DataFrame, pd.DataFrame]:
+def load_data(
+    tickers: list[str],
+    period: str = DEFAULT_LOOKBACK_PERIOD,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Online-only market data loader.
     Fetches historical closing prices and share volumes from Yahoo Finance into memory.
@@ -95,56 +102,130 @@ def load_data(tickers: list[str], period: str = "60d") -> tuple[pd.DataFrame, pd
     close_df, volume_df, _, _ = fetch_historical_prices_and_volumes(
         tickers=tickers,
         period=period,
+        start_date=start_date,
+        end_date=end_date,
     )
     print("Successfully retrieved online market data.")
     return close_df, volume_df
 
 
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Risk Ghost Stock Analyzer: Portfolio Risk & Liquidity Diagnostic (CLI)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  python project.py\n"
+            "  python project.py portfolio.csv USD\n"
+            "  python project.py portfolio.csv EUR --cov sample\n"
+            "  python project.py --preset 2008_gfc\n"
+            "  python project.py portfolio.csv USD --start 2020-01-01 --end 2020-06-30 --cov ewma\n"
+        ),
+    )
+    parser.add_argument(
+        "portfolio",
+        nargs="?",
+        default=None,
+        help="Path to portfolio CSV file (default: data/portfolio.csv)",
+    )
+    parser.add_argument(
+        "currency",
+        nargs="?",
+        default="USD",
+        help="Base reporting currency (default: USD, e.g. USD, EUR, GBP, INR)",
+    )
+    parser.add_argument(
+        "--start",
+        dest="start_date",
+        default=None,
+        help="Optional historical start date (YYYY-MM-DD). Must be paired with --end.",
+    )
+    parser.add_argument(
+        "--end",
+        dest="end_date",
+        default=None,
+        help="Optional historical end date (YYYY-MM-DD). Must be paired with --start.",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=sorted(CRISIS_PRESETS.keys()),
+        default=None,
+        help="Historical crisis stress-test preset (sets window and default tickers if no CSV given).",
+    )
+    parser.add_argument(
+        "--cov",
+        dest="cov_method",
+        choices=["ledoit_wolf", "sample", "ewma"],
+        default="ledoit_wolf",
+        help="Covariance estimation method (default: ledoit_wolf).",
+    )
+    return parser
+
+
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
-        print("\nRisk Ghost Stock Analyzer: Portfolio Risk & Liquidity Diagnostic (CLI)")
-        print("\nUsage:")
-        print("  python project.py [PORTFOLIO_CSV] [BASE_CURRENCY]")
-        print("\nArguments:")
-        print("  PORTFOLIO_CSV   Path to portfolio CSV file (default: portfolio.csv)")
-        print("                  Accepts columns 'Ticker,Shares' or 'Stock names,No. of shares holds'")
-        print("  BASE_CURRENCY   Base reporting currency (default: USD, e.g. USD, EUR, GBP, INR)")
-        print("\nExamples:")
-        print("  python project.py")
-        print("  python project.py portfolio.csv USD")
-        print("  python project.py my_portfolio.csv EUR")
-        print("\nSupported Instruments:")
-        print("  Any valid Yahoo Finance equity or ETF ticker (e.g. AAPL, NVDA, RELIANCE.NS, VOD.L, 005930.KS)")
-        print("  (Note: Example tickers are illustrative and do not form a restricted allowlist)\n")
-        sys.exit(0)
+    parser = build_arg_parser()
+    args = parser.parse_args()
 
-    default_file = str(DEFAULT_PORTFOLIO_PATH if DEFAULT_PORTFOLIO_PATH.exists() else "portfolio.csv")
-    filepath = sys.argv[1] if len(sys.argv) > 1 else default_file
-    if not Path(filepath).exists() and (DEFAULT_DATA_DIR / Path(filepath).name).exists():
-        filepath = str(DEFAULT_DATA_DIR / Path(filepath).name)
-    base_currency = sys.argv[2] if len(sys.argv) > 2 else "USD"
-
-    print("\n" + "=" * 72)
-    print("           Risk Ghost Stock Analyzer - Quantitative Finance")
-    print("=" * 72)
-    print(f"Portfolio File: {filepath}")
-    print(f"Base Currency:  {base_currency}")
-
-    try:
-        raw_holdings = parse_portfolio_csv(filepath)
-    except Exception as e:
-        print(f"\n[Error] Unable to load portfolio file '{filepath}': {e}")
+    if bool(args.start_date) != bool(args.end_date):
+        print("\n[Error] --start and --end must be provided together.")
         sys.exit(1)
 
-    # Normalize identifiers with convenience aliases if matched, else raw ticker
-    normalized_holdings = []
-    for ident, qty in raw_holdings:
-        sym = CONVENIENCE_ALIASES.get(ident.strip().lower(), ident.strip().upper())
-        normalized_holdings.append((sym, qty))
+    base_currency = args.currency.strip().upper()
+    start_date = args.start_date
+    end_date = args.end_date
+    default_file = str(DEFAULT_PORTFOLIO_PATH if DEFAULT_PORTFOLIO_PATH.exists() else "portfolio.csv")
+
+    print("\n" + "=" * 78)
+    print("             Risk Ghost Stock Analyzer - Quantitative Finance")
+    print("=" * 78)
+
+    if args.preset:
+        preset = CRISIS_PRESETS[args.preset]
+        if start_date is None and end_date is None:
+            start_date = str(preset["start_date"])
+            end_date = str(preset["end_date"])
+        print(f"Crisis Preset:  {args.preset} ({preset['label']})")
+
+    if args.preset and args.portfolio is None:
+        preset_tickers = list(CRISIS_PRESETS[args.preset]["tickers"])
+        normalized_holdings = [(t, 100.0) for t in preset_tickers]
+        print(f"Holdings:       Preset basket (100 shares each): {', '.join(preset_tickers)}")
+    else:
+        filepath = args.portfolio if args.portfolio is not None else default_file
+        if not Path(filepath).exists() and (DEFAULT_DATA_DIR / Path(filepath).name).exists():
+            filepath = str(DEFAULT_DATA_DIR / Path(filepath).name)
+        print(f"Portfolio File: {filepath}")
+        try:
+            raw_holdings = parse_portfolio_csv(filepath)
+        except Exception as e:
+            print(f"\n[Error] Unable to load portfolio file '{filepath}': {e}")
+            sys.exit(1)
+
+        normalized_holdings = []
+        for ident, qty in raw_holdings:
+            sym = CONVENIENCE_ALIASES.get(ident.strip().lower(), ident.strip().upper())
+            normalized_holdings.append((sym, qty))
+
+    window_label = (
+        f"{start_date} to {end_date}"
+        if (start_date and end_date)
+        else f"trailing {DEFAULT_LOOKBACK_PERIOD}"
+    )
+    print(f"Base Currency:  {base_currency}")
+    print(f"Return Window:  {window_label} (ADV window: trailing {DEFAULT_ADV_WINDOW}d)")
+    print(f"Covariance:     {args.cov_method}")
 
     print(f"\nAnalyzing {len(normalized_holdings)} holdings online...")
     try:
-        result = analyze_portfolio(normalized_holdings, base_currency=base_currency)
+        result = analyze_portfolio(
+            normalized_holdings,
+            base_currency=base_currency,
+            start_date=start_date,
+            end_date=end_date,
+            lookback_days=252,
+            adv_window=DEFAULT_ADV_WINDOW,
+            cov_method=args.cov_method,
+        )
     except Exception as e:
         print(f"\n[Error] Analysis failed: {e}")
         sys.exit(1)
@@ -158,10 +239,26 @@ def main():
         f"({result.annualized_portfolio_volatility_pct:.1f}% annualized)"
     )
 
+    # Tail risk, efficiency, and composite health score summary
+    print("\n--- Tail Risk, Efficiency & Health Summary ---")
+    print(f"Historical VaR (95%, 1-day):   {result.var_95_pct:.2f}%")
+    print(f"Historical CVaR (95%, 1-day):  {result.cvar_95_pct:.2f}%")
+    print(f"Annualized Sharpe Ratio:       {result.sharpe_ratio:.2f}")
+    print(f"Annualized Sortino Ratio:      {result.sortino_ratio:.2f}")
+    hs = result.health_score
+    if hs:
+        print(
+            f"Composite Health Score:        {hs['total_score']:.1f} / 100  "
+            f"(Conc: {hs['concentration_score']:.1f}/25 | "
+            f"Liq: {hs['liquidity_score']:.1f}/25 | "
+            f"Tail: {hs['tail_risk_score']:.1f}/25 | "
+            f"Eff: {hs['efficiency_score']:.1f}/25)"
+        )
+
     # Section 1: Capital Weight vs Risk Contribution
     print("\n1. Capital Weight % vs. Risk Contribution % (Euler Decomposition):")
     print(f"{'Ticker':<12} | {'Currency':<8} | {'Weight %':<9} | {'Risk %':<9} | {'Diagnostic Note'}")
-    print("-" * 72)
+    print("-" * 78)
     for h in result.holdings:
         print(
             f"{h.ticker:<12} | {h.currency:<8} | {h.weight_pct:>8.1f}% | {h.risk_contribution_pct:>8.1f}% | {h.risk_flag}"
@@ -172,31 +269,37 @@ def main():
         print("    High covariance/volatility creates latent fragility despite nominal diversification.")
 
     # Section 2: Liquidity Diagnostics
-    print("\n2. Heuristic Liquidity & Market Impact (Almgren-Chriss Model):")
+    print(f"\n2. Heuristic Liquidity & Market Impact (Almgren-Chriss, trailing {DEFAULT_ADV_WINDOW}d ADV):")
     print(f"{'Ticker':<12} | {'Shares':<10} | {'ADV (Shares)':<14} | {'Days to Exit':<12} | {'Slippage %'}")
-    print("-" * 72)
+    print("-" * 78)
     for h in result.holdings:
         print(
             f"{h.ticker:<12} | {int(h.shares):>10,d} | {h.adv_shares:>14,.0f} | {h.days_to_exit:>10.1f} d | {h.slippage_pct:>9.2f}%"
         )
     print("   Note: Slippage is an illustrative model estimate (0.05% spread floor + square-root impact), not a broker quote.")
 
-    # Section 3: Risk-Balancing Adjustment
-    print("\n3. Illustrative Equal-Risk Adjustment Heuristic:")
-    print(f"{'Ticker':<12} | {'Current Wt %':<13} | {'Adjusted Wt %':<15} | {'Daily Vol %'}")
-    print("-" * 72)
-    for h in result.holdings:
+    # Section 3: Side-by-side Weight Optimization Comparison
+    print("\n3. Risk Parity & Rebalancing Weight Comparison:")
+    print(
+        f"{'Ticker':<10} | {'Current Wt %':>12} | {'1-Step Heuristic %':>18} | "
+        f"{'Exact CCD %':>11} | {'Liquidity-Constrained RP %':>26}"
+    )
+    print("-" * 88)
+    for i, h in enumerate(result.holdings):
+        ccd_pct = float(result.ccd_weights[i]) * 100.0 if i < len(result.ccd_weights) else 0.0
+        liq_pct = float(result.liq_rp_weights[i]) * 100.0 if i < len(result.liq_rp_weights) else 0.0
         print(
-            f"{h.ticker:<12} | {h.weight_pct:>11.1f}% | {h.suggested_weight_pct:>13.1f}% | {h.daily_volatility_pct:>10.2f}%"
+            f"{h.ticker:<10} | {h.weight_pct:>11.1f}% | {h.suggested_weight_pct:>17.1f}% | "
+            f"{ccd_pct:>10.1f}% | {liq_pct:>25.1f}%"
         )
-    print("   Note: One-step heuristic adjustment toward equal risk contribution, not an exact non-linear optimizer.")
 
     # Section 4: Drawdowns
-    print("\n4. Historical 60-Day Max Drawdowns (Base Currency):")
+    obs_count = len(result.base_prices_df)
+    print(f"\n4. Historical Max Drawdowns ({obs_count} trading days, Base Currency):")
     for h in result.holdings:
         print(f"   {h.ticker:<12}: {h.max_drawdown_pct:>6.2f}%")
 
-    print("\n" + "=" * 72 + "\n")
+    print("\n" + "=" * 78 + "\n")
 
 
 if __name__ == "__main__":

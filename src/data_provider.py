@@ -10,8 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import time
 import warnings
-from typing import Dict, List, Optional, Tuple
-import numpy as np
+from typing import Any, Dict, List, Optional, Tuple, TypedDict
 import pandas as pd
 import yfinance as yf
 
@@ -73,7 +72,7 @@ class InstrumentMetadata:
         return self.currency.upper()
 
 
-def search_company(query: str, max_results: int = 8) -> List[Dict[str, str]]:
+def search_company(query: str, max_results: int = 8) -> List[Dict[str, Any]]:
     """
     Search for companies or tickers using yfinance.Search.
     Returns a list of candidate dictionaries with symbol, name, exchange, type, and currency.
@@ -93,7 +92,7 @@ def search_company(query: str, max_results: int = 8) -> List[Dict[str, str]]:
             raise RateLimitError(f"Yahoo Finance rate limit reached while searching for '{clean_query}'.") from e
         raise MarketDataError(f"Search request failed for '{clean_query}': {e}") from e
 
-    results: List[Dict[str, str]] = []
+    results: List[Dict[str, Any]] = []
     supported_types = {"EQUITY", "ETF", "MUTUALFUND"}
 
     for q in raw_quotes:
@@ -140,7 +139,7 @@ def get_ticker_metadata(symbol: str, retries: int = 2) -> InstrumentMetadata:
         try:
             ticker_obj = yf.Ticker(clean_symbol)
             fast_info = getattr(ticker_obj, "fast_info", None)
-            info = {}
+            info: Dict[str, Any] = {}
             # Try fast_info first (faster, less overhead)
             currency = ""
             exchange = ""
@@ -220,15 +219,66 @@ def get_ticker_metadata(symbol: str, retries: int = 2) -> InstrumentMetadata:
     raise MarketDataError(f"Failed to retrieve metadata for '{clean_symbol}': {last_err}")
 
 
+DEFAULT_LOOKBACK_PERIOD = "252d"
+DEFAULT_ADV_WINDOW = 30
+
+class CrisisPreset(TypedDict):
+    label: str
+    start_date: str
+    end_date: str
+    tickers: List[str]
+
+
+# Historical crisis stress-test presets accessible by both CLI and UI
+CRISIS_PRESETS: Dict[str, CrisisPreset] = {
+    "2008_gfc": {
+        "label": "2008 Global Financial Crisis",
+        "start_date": "2008-01-01",
+        "end_date": "2009-06-30",
+        "tickers": ["XLF", "XLK", "XLE", "XLV", "TLT", "GLD"],
+    },
+    "2020_covid": {
+        "label": "2020 COVID-19 Crash",
+        "start_date": "2020-01-01",
+        "end_date": "2020-06-30",
+        "tickers": ["AAPL", "MSFT", "NVDA", "TSLA", "BA", "CCL", "TLT"],
+    },
+    "2025_ai_selloff": {
+        "label": "2025 AI & Power Selloff",
+        "start_date": "2024-11-01",
+        "end_date": "2025-03-31",
+        "tickers": ["NVDA", "AVGO", "MSFT", "AAPL", "VST", "CEG", "TLT"],
+    },
+}
+
+
+def calculate_trailing_adv(volume_df: pd.DataFrame, adv_window: int = DEFAULT_ADV_WINDOW) -> pd.Series:
+    """
+    Computes trailing Average Daily Volume (ADV) over the most recent `adv_window`
+    trading days so liquidity metrics reflect recent market depth:
+        ADV_i = mean(volume_i[-adv_window:])
+    """
+    if adv_window <= 0:
+        raise ValueError("adv_window must be a positive integer.")
+    if volume_df.empty:
+        return pd.Series(dtype=float)
+    return volume_df.tail(adv_window).mean()
+
+
 def fetch_historical_prices_and_volumes(
     tickers: List[str],
-    period: str = "60d",
+    period: str = DEFAULT_LOOKBACK_PERIOD,
     interval: str = "1d",
     min_observations: int = 15,
     retries: int = 2,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    adv_window: int = DEFAULT_ADV_WINDOW,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, InstrumentMetadata], str]:
     """
     Downloads historical close prices and trading volumes online using yfinance.
+    If both `start_date` and `end_date` are provided, passes them to yfinance
+    instead of `period`. Otherwise defaults to `period="252d"` (1 trading year).
     Performs bounded retries on transient connection failures.
     Returns:
         close_df: DataFrame of closing prices (in instrument native trading units, corrected for subunits)
@@ -236,10 +286,14 @@ def fetch_historical_prices_and_volumes(
         metadata_map: Dict mapping ticker to InstrumentMetadata
         fetch_timestamp: UTC ISO timestamp of retrieval
     Raises:
-        MarketDataError, TickerNotFoundError, InsufficientDataError, RateLimitError
+        MarketDataError, TickerNotFoundError, InsufficientDataError, RateLimitError, ValueError
     """
     if not tickers:
         raise ValueError("Tickers list cannot be empty.")
+    if bool(start_date) != bool(end_date):
+        raise ValueError("Both start_date and end_date must be provided together.")
+    if adv_window <= 0:
+        raise ValueError("adv_window must be a positive integer.")
 
     clean_tickers = [t.strip().upper() for t in tickers]
     metadata_map: Dict[str, InstrumentMetadata] = {}
@@ -252,17 +306,23 @@ def fetch_historical_prices_and_volumes(
     raw_df: Optional[pd.DataFrame] = None
     last_err: Optional[Exception] = None
 
+    download_kwargs: Dict[str, object] = {
+        "tickers": clean_tickers,
+        "interval": interval,
+        "progress": False,
+        "auto_adjust": True,
+        "timeout": 10,
+    }
+    if start_date and end_date:
+        download_kwargs["start"] = start_date
+        download_kwargs["end"] = end_date
+    else:
+        download_kwargs["period"] = period
+
     for attempt in range(retries + 1):
         try:
             # yfinance download
-            raw_df = yf.download(
-                tickers=clean_tickers,
-                period=period,
-                interval=interval,
-                progress=False,
-                auto_adjust=True,
-                timeout=10,
-            )
+            raw_df = yf.download(**download_kwargs)
             if raw_df is not None and not raw_df.empty:
                 break
         except Exception as e:
@@ -346,9 +406,11 @@ def fetch_historical_prices_and_volumes(
 def fetch_fx_history(
     from_currency: str,
     to_currency: str,
-    period: str = "60d",
+    period: str = DEFAULT_LOOKBACK_PERIOD,
     target_index: Optional[pd.DatetimeIndex] = None,
     retries: int = 2,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
 ) -> pd.Series:
     """
     Retrieves historical FX exchange rates online to convert from_currency -> to_currency.
@@ -358,6 +420,9 @@ def fetch_fx_history(
     Handles reciprocal lookup if the inverse pair is standard on Yahoo Finance (e.g. USD/INR).
     Aligns dates against target_index using bounded forward-fill.
     """
+    if bool(start_date) != bool(end_date):
+        raise ValueError("Both start_date and end_date must be provided together.")
+
     from_curr = from_currency.strip().upper()
     to_curr = to_currency.strip().upper()
 
@@ -373,10 +438,21 @@ def fetch_fx_history(
     fx_series: Optional[pd.Series] = None
     last_err: Optional[Exception] = None
 
+    fx_kwargs: Dict[str, object] = {
+        "progress": False,
+        "auto_adjust": True,
+        "timeout": 10,
+    }
+    if start_date and end_date:
+        fx_kwargs["start"] = start_date
+        fx_kwargs["end"] = end_date
+    else:
+        fx_kwargs["period"] = period
+
     for attempt in range(retries + 1):
         try:
             # Try direct pair first
-            df = yf.download(direct_symbol, period=period, progress=False, auto_adjust=True, timeout=10)
+            df = yf.download(direct_symbol, **fx_kwargs)
             if df is not None and not df.empty and "Close" in df:
                 close = df["Close"]
                 if isinstance(close, pd.DataFrame):
@@ -387,7 +463,7 @@ def fetch_fx_history(
                     break
 
             # Try inverse pair
-            df_inv = yf.download(inverse_symbol, period=period, progress=False, auto_adjust=True, timeout=10)
+            df_inv = yf.download(inverse_symbol, **fx_kwargs)
             if df_inv is not None and not df_inv.empty and "Close" in df_inv:
                 close_inv = df_inv["Close"]
                 if isinstance(close_inv, pd.DataFrame):

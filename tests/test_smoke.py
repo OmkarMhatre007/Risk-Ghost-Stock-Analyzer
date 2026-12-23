@@ -15,10 +15,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-try:
-    from src.data_provider import get_ticker_metadata, fetch_historical_prices_and_volumes, search_company
-except ImportError:
-    from data_provider import get_ticker_metadata, fetch_historical_prices_and_volumes, search_company
+from src.data_provider import (
+    fetch_historical_prices_and_volumes,
+    get_ticker_metadata,
+    search_company,
+)
 
 
 @pytest.mark.skipif(

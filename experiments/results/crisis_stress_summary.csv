@@ -1,0 +1,13 @@
+crisis,crisis_label,eval_start,eval_end,strategy,label,n_days,n_rebalances,annualized_return_pct,gross_annualized_return_pct,net_of_slippage_return_pct,cumulative_net_return_pct,annualized_volatility_pct,sharpe_ratio,sortino_ratio,calmar_ratio,max_drawdown_pct,var_95_pct,cvar_95_pct,avg_turnover_pct,total_slippage_drag_pct,annualized_slippage_bps
+2008_gfc,2008 Global Financial Crisis,2008-01-02,2009-06-29,equal_weight,Equal Weight (1/N),376,17,-14.39,-14.35,-14.39,-20.69,27.5,-0.594,-0.826,-0.312,-37.92,2.8,3.97,3.17,0.06,4.1
+2008_gfc,2008 Global Financial Crisis,2008-01-02,2009-06-29,heuristic_1step,1-Step Heuristic,376,17,-8.06,-8.01,-8.06,-11.78,17.55,-0.647,-0.908,-0.286,-23.95,1.73,2.4,3.34,0.07,4.6
+2008_gfc,2008 Global Financial Crisis,2008-01-02,2009-06-29,exact_rp_sample,Exact CCD RP (Sample),376,17,-5.27,-5.23,-5.27,-7.76,13.49,-0.643,-0.927,-0.241,-17.3,1.36,1.76,2.58,0.05,3.7
+2008_gfc,2008 Global Financial Crisis,2008-01-02,2009-06-29,liq_constrained_rp_lw,Liq.-Constrained RP (LW),376,17,-7.49,-7.44,-7.49,-10.96,17.02,-0.627,-0.884,-0.262,-23.56,1.63,2.35,3.09,0.06,4.4
+2020_covid,2020 COVID-19 Crash,2020-01-02,2020-06-29,equal_weight,Equal Weight (1/N),124,5,39.49,39.65,39.49,17.79,56.38,0.864,1.155,1.209,-44.03,6.29,9.23,7.64,0.07,16.4
+2020_covid,2020 COVID-19 Crash,2020-01-02,2020-06-29,heuristic_1step,1-Step Heuristic,124,5,10.31,10.37,10.31,4.95,49.19,0.434,0.557,0.606,-42.6,5.85,8.54,4.13,0.03,5.8
+2020_covid,2020 COVID-19 Crash,2020-01-02,2020-06-29,exact_rp_sample,Exact CCD RP (Sample),124,5,30.23,30.33,30.23,13.88,27.35,1.051,1.389,1.218,-27.29,2.82,4.54,6.18,0.04,10.2
+2020_covid,2020 COVID-19 Crash,2020-01-02,2020-06-29,liq_constrained_rp_lw,Liq.-Constrained RP (LW),124,5,25.31,25.42,25.31,11.74,41.99,0.725,0.945,0.932,-37.47,5.24,7.23,6.68,0.05,11.1
+2025_ai_selloff,2025 AI & Power Selloff,2024-11-01,2025-03-28,equal_weight,Equal Weight (1/N),100,4,-10.02,-9.97,-10.02,-4.11,36.53,-0.29,-0.352,-0.281,-21.66,3.62,6.2,4.97,0.03,5.9
+2025_ai_selloff,2025 AI & Power Selloff,2024-11-01,2025-03-28,heuristic_1step,1-Step Heuristic,100,4,-5.71,-5.64,-5.71,-2.3,22.28,-0.449,-0.56,-0.423,-12.99,2.24,3.68,5.71,0.03,6.6
+2025_ai_selloff,2025 AI & Power Selloff,2024-11-01,2025-03-28,exact_rp_sample,Exact CCD RP (Sample),100,4,-3.28,-3.24,-3.28,-1.32,18.35,-0.462,-0.581,-0.404,-9.87,1.89,2.98,3.56,0.02,4.1
+2025_ai_selloff,2025 AI & Power Selloff,2024-11-01,2025-03-28,liq_constrained_rp_lw,Liq.-Constrained RP (LW),100,4,-6.17,-6.13,-6.17,-2.5,21.65,-0.494,-0.61,-0.48,-12.92,2.26,3.66,3.36,0.02,3.9

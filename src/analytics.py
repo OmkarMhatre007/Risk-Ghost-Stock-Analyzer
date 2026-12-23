@@ -4,16 +4,50 @@ Quantitative Portfolio Analytics & Risk Engine for Risk Ghost.
 Implements:
 - Euler homogeneous risk decomposition (Marginal, Component, and Percentage Risk Contribution).
 - Almgren-Chriss square-root heuristic liquidity analysis (ADV and days to exit).
-- Illustrative risk-balancing adjustment heuristic.
+- Covariance estimation (Ledoit-Wolf shrinkage, sample, and EWMA).
+- Tail risk metrics (Historical VaR, Historical CVaR / Expected Shortfall, Parametric Normal VaR).
+- Currency-matched risk-adjusted ratios (Sharpe, Sortino, Calmar).
+- Illustrative 1-step risk-balancing adjustment heuristic (`rebalance_heuristic_1step`).
+- Exact unconstrained Risk Parity via Spinu (2013) Cyclical Coordinate Descent (CCD).
+- Liquidity-constrained Risk Parity via SLSQP optimization.
+- Composite 0-100 portfolio health score heuristic.
 - Maximum drawdown calculation.
-- Covariance and correlation estimation.
 - Covariance-aware multivariate Monte Carlo scenario analysis.
 """
 
 import math
-from typing import Dict, List, Optional, Tuple
+import warnings
+from typing import Dict, List, Optional, Tuple, TypedDict
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
+from scipy.stats import norm
+from sklearn.covariance import LedoitWolf
+
+
+class RiskAdjustedRatios(TypedDict):
+    sharpe_ratio: float
+    sortino_ratio: float
+    calmar_ratio: Optional[float]
+    annualized_return_pct: float
+    annualized_volatility_pct: float
+    rf_annual: float
+
+
+class HealthScoreResult(TypedDict):
+    total_score: float
+    concentration_score: float
+    liquidity_score: float
+    tail_risk_score: float
+    efficiency_score: float
+    formula_note: str
+
+DEFAULT_RISK_FREE_RATES: Dict[str, float] = {
+    "USD": 0.045,
+    "INR": 0.065,
+    "EUR": 0.030,
+    "GBP": 0.045,
+}
 
 
 def calculate_risk_contribution(weights: np.ndarray, cov_matrix: np.ndarray) -> np.ndarray:
@@ -196,6 +230,474 @@ def rebalance_to_equal_risk(
     return np.round(w_final, 6)
 
 
+# Baseline alias preserving the 1-step heuristic alongside exact optimizers
+rebalance_heuristic_1step = rebalance_to_equal_risk
+
+
+def estimate_covariance(
+    returns_df: pd.DataFrame,
+    method: str = "ledoit_wolf",
+    lam: float = 0.94,
+) -> np.ndarray:
+    """
+    Estimates the daily asset return covariance matrix Sigma.
+
+    Supported methods:
+    - "sample": Unbiased sample covariance (ddof=1):
+        Sigma = returns_df.cov().values
+    - "ledoit_wolf": Ledoit-Wolf linear shrinkage toward a scaled identity matrix
+      via `sklearn.covariance.LedoitWolf().fit(returns_df.values).covariance_`.
+    - "ewma": Finite-sample normalized RiskMetrics Exponentially Weighted Moving Average
+      covariance with decay factor `lam` (0 < lam < 1, default 0.94):
+        X_t = r_t - mean(r)
+        w_t = ((1 - lam) * lam^(T - 1 - t)) / sum_{s=0}^{T-1} ((1 - lam) * lam^(T - 1 - s))
+        Sigma = sum_{t=0}^{T-1} w_t * (X_t @ X_t.T)
+
+    Always returns a symmetric 2D float64 NumPy array.
+    """
+    if not isinstance(returns_df, pd.DataFrame) or returns_df.empty:
+        raise ValueError("returns_df must be a non-empty DataFrame.")
+    if len(returns_df) < 2:
+        raise ValueError("At least 2 return observations are required to estimate covariance.")
+
+    clean_returns = returns_df.dropna()
+    if len(clean_returns) < 2:
+        raise ValueError("At least 2 complete return observations are required to estimate covariance.")
+
+    method_key = method.strip().lower()
+    if method_key == "sample":
+        cov = clean_returns.cov().values.astype(float)
+    elif method_key == "ledoit_wolf":
+        lw = LedoitWolf().fit(clean_returns.values.astype(float))
+        cov = np.asarray(lw.covariance_, dtype=float)
+    elif method_key == "ewma":
+        if not (0.0 < lam < 1.0):
+            raise ValueError("EWMA decay factor `lam` must lie strictly in (0, 1).")
+        X = clean_returns.values.astype(float)
+        X = X - X.mean(axis=0, keepdims=True)
+        T = X.shape[0]
+        ages = np.arange(T - 1, -1, -1, dtype=float)
+        raw_weights = (1.0 - lam) * (lam ** ages)
+        w = raw_weights / np.sum(raw_weights)
+        X_weighted = X * np.sqrt(w)[:, np.newaxis]
+        cov = X_weighted.T @ X_weighted
+    else:
+        raise ValueError(
+            f"Unsupported covariance estimation method '{method}'. "
+            "Choose from 'ledoit_wolf', 'sample', or 'ewma'."
+        )
+
+    cov = 0.5 * (cov + cov.T)
+    return cov
+
+
+def calculate_var_cvar(
+    portfolio_returns: np.ndarray | pd.Series,
+    confidence: float = 0.95,
+) -> Dict[str, float]:
+    """
+    Computes daily tail-risk metrics from decimal portfolio returns (e.g., -0.02 = -2%),
+    reporting all losses as non-negative percentages:
+
+    Mathematical formulas (with alpha = 1 - confidence):
+        cutoff = percentile(r, alpha * 100)
+        historical_var_pct  = max(0, -cutoff * 100)
+        historical_cvar_pct = max(0, -mean(r[r <= cutoff]) * 100)
+        parametric_var_pct  = max(0, -(mu + Phi^{-1}(alpha) * sigma) * 100)
+
+    where mu = mean(r), sigma = std(r, ddof=1), and Phi^{-1} is the standard normal
+    inverse CDF (`scipy.stats.norm.ppf`).
+
+    Invariant:
+        historical_cvar_pct >= historical_var_pct >= 0.0
+    """
+    if not (0.0 < confidence < 1.0):
+        raise ValueError("confidence must lie strictly between 0 and 1.")
+
+    r = np.asarray(portfolio_returns, dtype=float).ravel()
+    r = r[~np.isnan(r)]
+    if r.size == 0:
+        raise ValueError("portfolio_returns must contain at least one valid observation.")
+
+    alpha = 1.0 - confidence
+    cutoff = float(np.percentile(r, alpha * 100.0))
+    tail = r[r <= cutoff]
+
+    hist_var_pct = max(0.0, -cutoff * 100.0)
+    hist_cvar_pct = max(0.0, -float(np.mean(tail)) * 100.0) if tail.size > 0 else hist_var_pct
+
+    mu = float(np.mean(r))
+    sigma = float(np.std(r, ddof=1)) if r.size > 1 else 0.0
+    z_alpha = float(norm.ppf(alpha))
+    param_var_pct = max(0.0, -(mu + z_alpha * sigma) * 100.0)
+
+    return {
+        "confidence": float(confidence),
+        "historical_var_pct": float(hist_var_pct),
+        "historical_cvar_pct": float(hist_cvar_pct),
+        "parametric_var_pct": float(param_var_pct),
+    }
+
+
+def calculate_risk_adjusted_ratios(
+    portfolio_returns: np.ndarray | pd.Series,
+    rf_annual: float = 0.045,
+    max_drawdown_pct: float | None = None,
+) -> RiskAdjustedRatios:
+    """
+    Computes annualized risk-adjusted performance ratios from decimal daily returns
+    using 252 trading days per year:
+
+        rf_daily = rf_annual / 252
+        excess_t = r_t - rf_daily
+        annualized_return_pct = mean(r) * 252 * 100
+        annualized_volatility_pct = std(r, ddof=1) * sqrt(252) * 100
+        sharpe_ratio = (mean(excess) / std(r, ddof=1)) * sqrt(252)
+        downside_dev = sqrt(mean(min(excess, 0)^2))
+        sortino_ratio = (mean(excess) / downside_dev) * sqrt(252)
+        calmar_ratio = annualized_return_pct / abs(max_drawdown_pct)   (if max_drawdown_pct provided and nonzero)
+
+    If std(r, ddof=1) <= 1e-12, sharpe_ratio is 0.0.
+    If downside_dev <= 1e-12, sortino_ratio is 0.0.
+    """
+    r = np.asarray(portfolio_returns, dtype=float).ravel()
+    r = r[~np.isnan(r)]
+    if r.size < 2:
+        raise ValueError("At least 2 valid return observations are required.")
+
+    trading_days = 252.0
+    rf_daily = float(rf_annual) / trading_days
+    excess = r - rf_daily
+    mean_excess = float(np.mean(excess))
+    std_daily = float(np.std(r, ddof=1))
+
+    sharpe_ratio = (mean_excess / std_daily) * math.sqrt(trading_days) if std_daily > 1e-12 else 0.0
+
+    downside = np.minimum(excess, 0.0)
+    downside_dev = math.sqrt(float(np.mean(downside ** 2)))
+    sortino_ratio = (mean_excess / downside_dev) * math.sqrt(trading_days) if downside_dev > 1e-12 else 0.0
+
+    ann_return_pct = float(np.mean(r)) * trading_days * 100.0
+    ann_vol_pct = std_daily * math.sqrt(trading_days) * 100.0
+
+    calmar_ratio: Optional[float] = None
+    if max_drawdown_pct is not None:
+        mdd_abs = abs(float(max_drawdown_pct))
+        if mdd_abs > 1e-12:
+            calmar_ratio = ann_return_pct / mdd_abs
+
+    return {
+        "sharpe_ratio": float(sharpe_ratio),
+        "sortino_ratio": float(sortino_ratio),
+        "calmar_ratio": float(calmar_ratio) if calmar_ratio is not None else None,
+        "annualized_return_pct": float(ann_return_pct),
+        "annualized_volatility_pct": float(ann_vol_pct),
+        "rf_annual": float(rf_annual),
+    }
+
+
+def solve_risk_parity_ccd(
+    cov_matrix: np.ndarray,
+    risk_budgets: np.ndarray | None = None,
+    tol: float = 1e-8,
+    max_iter: int = 500,
+) -> np.ndarray:
+    """
+    Exact unconstrained Risk Parity (Equal Risk Contribution when budgets are equal)
+    via Spinu (2013) / Griveau-Billion et al. (2013) Cyclical Coordinate Descent (CCD).
+
+    Solves the strictly convex formulation in unnormalized coordinates x > 0:
+        min_{x > 0}  0.5 * (x.T @ Sigma @ x) - sum_i b_i * ln(x_i)
+
+    Coordinate update for each asset i = 0, ..., n - 1 (NO clamping of x_i):
+        c_i = (Sigma @ x)_i - Sigma_{ii} * x_i
+        x_i = (-c_i + sqrt(c_i^2 + 4 * Sigma_{ii} * b_i)) / (2 * Sigma_{ii})
+
+    At convergence, returns normalized long-only weights:
+        w = x / sum(x)
+    satisfying:
+        RC_i = w_i * (Sigma @ w)_i / (w.T @ Sigma @ w) == b_i
+    """
+    cov = np.asarray(cov_matrix, dtype=float)
+    if cov.ndim != 2 or cov.shape[0] != cov.shape[1]:
+        raise ValueError("cov_matrix must be a 2D square matrix.")
+    n = cov.shape[0]
+    if n == 0:
+        raise ValueError("cov_matrix cannot be empty.")
+    if n == 1:
+        return np.array([1.0], dtype=float)
+
+    cov = 0.5 * (cov + cov.T)
+    diag = np.diag(cov)
+    if np.any(diag <= 0.0):
+        raise ValueError("All diagonal variances of cov_matrix must be strictly positive for CCD.")
+
+    if risk_budgets is None:
+        b = np.full(n, 1.0 / n, dtype=float)
+    else:
+        b = np.asarray(risk_budgets, dtype=float).ravel()
+        if len(b) != n:
+            raise ValueError(f"Dimension mismatch: {len(b)} risk budgets vs {n}x{n} covariance matrix.")
+        if np.any(b <= 0.0):
+            raise ValueError("All risk budgets must be strictly positive for CCD.")
+        b = b / np.sum(b)
+
+    # Strictly positive inverse-volatility initialization
+    x = 1.0 / np.sqrt(diag)
+    converged = False
+
+    for _ in range(max_iter):
+        for i in range(n):
+            sigma_ii = float(diag[i])
+            c_i = float(cov[i] @ x) - sigma_ii * float(x[i])
+            x[i] = (-c_i + math.sqrt(c_i * c_i + 4.0 * sigma_ii * float(b[i]))) / (2.0 * sigma_ii)
+
+        w = x / np.sum(x)
+        port_var = float(w @ cov @ w)
+        if port_var > 0.0:
+            rc_frac = (w * (cov @ w)) / port_var
+            if float(np.max(np.abs(rc_frac - b))) < tol:
+                converged = True
+                break
+
+    if not converged:
+        warnings.warn(
+            f"Spinu CCD did not reach risk-budget tolerance {tol} within {max_iter} iterations.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    return x / np.sum(x)
+
+
+def solve_liquidity_constrained_risk_parity(
+    cov_matrix: np.ndarray,
+    prices: np.ndarray,
+    adv: np.ndarray,
+    portfolio_value: float,
+    max_days_to_exit: float = 5.0,
+    max_weight: float = 0.30,
+    risk_budgets: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Liquidity-constrained Risk Parity on normalized weights w using SLSQP.
+
+    Per-asset upper bound:
+        adv_cap_i = (0.20 * adv_i * max_days_to_exit * price_i) / portfolio_value
+        u_i = min(max_weight, adv_cap_i)
+
+    Feasibility safeguard:
+        Requires sum(u_i) >= 1.0.
+        - If sum(u_i) < 1.0 but sum(adv_cap_i) >= 1.0, relaxes `max_weight` proportionally
+          on assets with ADV headroom while preserving strict per-asset ADV caps (emits RuntimeWarning).
+        - If sum(adv_cap_i) < 1.0, scales upper bounds proportionally to sum to 1.0 (emits RuntimeWarning).
+
+    Optimization problem solved via `scipy.optimize.minimize(..., method="SLSQP")`:
+        min_w   sum_i (RC_%_i(w) - target_RC_%_i)^2
+        s.t.    sum_i w_i = 1.0
+                0.0 <= w_i <= u_i   for all i
+
+    where:
+        RC_%_i(w) = (w_i * (Sigma @ w)_i / (w.T @ Sigma @ w)) * 100
+        target_RC_%_i = b_i * 100
+    """
+    cov = np.asarray(cov_matrix, dtype=float)
+    prices_arr = np.asarray(prices, dtype=float).ravel()
+    adv_arr = np.asarray(adv, dtype=float).ravel()
+
+    if cov.ndim != 2 or cov.shape[0] != cov.shape[1]:
+        raise ValueError("cov_matrix must be a 2D square matrix.")
+    n = cov.shape[0]
+    if n == 0:
+        raise ValueError("cov_matrix cannot be empty.")
+    if len(prices_arr) != n or len(adv_arr) != n:
+        raise ValueError("prices and adv lengths must match cov_matrix dimension.")
+    if portfolio_value <= 0.0:
+        raise ValueError("portfolio_value must be strictly positive.")
+    if max_days_to_exit <= 0.0:
+        raise ValueError("max_days_to_exit must be strictly positive.")
+    if max_weight <= 0.0:
+        raise ValueError("max_weight must be strictly positive.")
+
+    if n == 1:
+        return np.array([1.0], dtype=float)
+
+    cov = 0.5 * (cov + cov.T)
+
+    if risk_budgets is None:
+        b = np.full(n, 1.0 / n, dtype=float)
+    else:
+        b = np.asarray(risk_budgets, dtype=float).ravel()
+        if len(b) != n:
+            raise ValueError(f"Dimension mismatch: {len(b)} risk budgets vs {n}x{n} covariance matrix.")
+        if np.any(b <= 0.0):
+            raise ValueError("All risk budgets must be strictly positive.")
+        b = b / np.sum(b)
+
+    target_rc_pct = b * 100.0
+
+    # Compute per-asset ADV upper bound assuming 20% daily volume participation
+    adv_cap = (0.20 * np.maximum(adv_arr, 0.0) * max_days_to_exit * np.maximum(prices_arr, 0.0)) / portfolio_value
+    u = np.minimum(max_weight, adv_cap)
+
+    # Ensure feasibility: sum(u_i) >= 1.0
+    if float(np.sum(u)) < 1.0 - 1e-12:
+        total_adv_cap = float(np.sum(adv_cap))
+        if total_adv_cap >= 1.0 - 1e-12:
+            warnings.warn(
+                "Sum of upper bounds under max_weight is below 1.0; relaxing max_weight "
+                "on assets with ADV headroom to preserve liquidity caps and restore feasibility.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            deficit = 1.0 - float(np.sum(u))
+            headroom = np.maximum(adv_cap - u, 0.0)
+            headroom_sum = float(np.sum(headroom))
+            if headroom_sum > 0.0:
+                u = np.minimum(u + deficit * (headroom / headroom_sum), adv_cap)
+        else:
+            warnings.warn(
+                f"Portfolio exceeds aggregate ADV liquidation capacity within {max_days_to_exit} days "
+                f"(sum(u_i)={float(np.sum(u)):.4f} < 1.0). Scaling upper bounds proportionally to restore feasibility.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            if total_adv_cap > 0.0:
+                u = adv_cap / total_adv_cap
+            else:
+                u = np.full(n, 1.0, dtype=float)
+
+    def _project_to_bounded_simplex(w_vec: np.ndarray, upper: np.ndarray) -> np.ndarray:
+        """Projects weights onto {0 <= w <= upper, sum(w) == 1} preserving upper bounds."""
+        w_p = np.clip(w_vec, 0.0, upper)
+        for _ in range(100):
+            residual = 1.0 - float(np.sum(w_p))
+            if abs(residual) <= 1e-12:
+                break
+            if residual > 0.0:
+                slack = upper - w_p
+                free = slack > 1e-15
+                if not np.any(free):
+                    break
+                step = residual * (slack[free] / float(np.sum(slack[free])))
+                w_p[free] = np.minimum(w_p[free] + step, upper[free])
+            else:
+                free = w_p > 1e-15
+                if not np.any(free):
+                    break
+                step = (-residual) * (w_p[free] / float(np.sum(w_p[free])))
+                w_p[free] = np.maximum(w_p[free] - step, 0.0)
+        return w_p
+
+    # Initialize from projected unconstrained CCD solution (fallback: proportional to u)
+    try:
+        w_ccd = solve_risk_parity_ccd(cov, risk_budgets=b)
+        w0 = _project_to_bounded_simplex(w_ccd, u)
+    except Exception:
+        w0 = _project_to_bounded_simplex(u / float(np.sum(u)), u)
+
+    def objective(w: np.ndarray) -> float:
+        port_var = float(w @ cov @ w)
+        if port_var <= 1e-18:
+            return 1e12
+        rc_pct = (w * (cov @ w)) / port_var * 100.0
+        diff = rc_pct - target_rc_pct
+        return float(np.sum(diff * diff))
+
+    bounds = [(0.0, float(u_i)) for u_i in u]
+    constraints = [{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}]
+
+    res = minimize(
+        objective,
+        w0,
+        method="SLSQP",
+        bounds=bounds,
+        constraints=constraints,
+        options={"ftol": 1e-12, "maxiter": 500},
+    )
+
+    candidate = res.x if (res.success and np.all(np.isfinite(res.x))) else (
+        res.x if (np.all(np.isfinite(res.x)) and objective(res.x) < objective(w0)) else w0
+    )
+    w_opt = _project_to_bounded_simplex(candidate, u)
+    return w_opt
+
+
+def calculate_portfolio_health_score(
+    rc_pct: np.ndarray,
+    weights: np.ndarray,
+    max_days_to_exit: float,
+    max_slippage_pct: float,
+    cvar_95_pct: float,
+    sharpe_ratio: float,
+) -> HealthScoreResult:
+    """
+    Transparent heuristic 0-100 Composite Portfolio Health Score built from
+    4 equally weighted sub-scores (each clamped to [0.0, 25.0]):
+
+    1. concentration_score (0-25): Normalized Herfindahl-Hirschman Index (HHI)
+       of positive risk contributions (for N > 1):
+           rc_pos = max(rc_pct, 0)
+           s_i = rc_pos_i / sum(rc_pos)   (uniform 1/N if sum(rc_pos) == 0)
+           hhi = sum(s_i^2)
+           nhhi = (hhi - 1/N) / (1 - 1/N)
+           concentration_score = 25 * (1 - clip(nhhi, 0, 1))
+       (For N == 1, concentration_score = 0.0.)
+
+    2. liquidity_score (0-25): Linear penalty on worst-case exit horizon (10 d floor)
+       and worst-case slippage (5% floor):
+           days_comp = 12.5 * max(0, 1 - max(0, max_days_to_exit) / 10.0)
+           slip_comp = 12.5 * max(0, 1 - max(0, max_slippage_pct) / 5.0)
+           liquidity_score = clip(days_comp + slip_comp, 0, 25)
+
+    3. tail_risk_score (0-25): Linear penalty on daily 95% CVaR (8% floor):
+           tail_risk_score = clip(25 * (1 - max(0, cvar_95_pct) / 8.0), 0, 25)
+
+    4. efficiency_score (0-25): Linear mapping of annualized Sharpe Ratio from [-0.5, 2.0]:
+           efficiency_score = clip(25 * (sharpe_ratio + 0.5) / 2.5, 0, 25)
+
+    total_score = concentration_score + liquidity_score + tail_risk_score + efficiency_score
+    """
+    rc_arr = np.asarray(rc_pct, dtype=float).ravel()
+    w_arr = np.asarray(weights, dtype=float).ravel()
+    if len(rc_arr) == 0 or len(rc_arr) != len(w_arr):
+        raise ValueError("rc_pct and weights must be non-empty arrays of equal length.")
+
+    n = len(rc_arr)
+    if n == 1:
+        concentration_score = 0.0
+    else:
+        rc_pos = np.maximum(rc_arr, 0.0)
+        rc_sum = float(np.sum(rc_pos))
+        rc_shares = (rc_pos / rc_sum) if rc_sum > 0.0 else np.full(n, 1.0 / n, dtype=float)
+        hhi = float(np.sum(rc_shares ** 2))
+        nhhi = (hhi - 1.0 / n) / (1.0 - 1.0 / n)
+        concentration_score = float(np.clip(25.0 * (1.0 - np.clip(nhhi, 0.0, 1.0)), 0.0, 25.0))
+
+    days_comp = 12.5 * max(0.0, 1.0 - max(0.0, float(max_days_to_exit)) / 10.0)
+    slip_comp = 12.5 * max(0.0, 1.0 - max(0.0, float(max_slippage_pct)) / 5.0)
+    liquidity_score = float(np.clip(days_comp + slip_comp, 0.0, 25.0))
+
+    tail_risk_score = float(np.clip(25.0 * (1.0 - max(0.0, float(cvar_95_pct)) / 8.0), 0.0, 25.0))
+    efficiency_score = float(np.clip(25.0 * (float(sharpe_ratio) + 0.5) / 2.5, 0.0, 25.0))
+
+    total_score = float(concentration_score + liquidity_score + tail_risk_score + efficiency_score)
+
+    return {
+        "total_score": round(total_score, 2),
+        "concentration_score": round(concentration_score, 2),
+        "liquidity_score": round(liquidity_score, 2),
+        "tail_risk_score": round(tail_risk_score, 2),
+        "efficiency_score": round(efficiency_score, 2),
+        "formula_note": (
+            "Heuristic 0-100 score = Concentration(25, normalized RC HHI) + "
+            "Liquidity(25, max exit days vs 10d & max slippage vs 5%) + "
+            "Tail Risk(25, daily 95% CVaR vs 8%) + "
+            "Efficiency(25, annualized Sharpe mapped linearly from -0.5 to 2.0)."
+        ),
+    }
+
+
 def evaluate_rebalanced_portfolio(
     suggested_weights: np.ndarray,
     cov_matrix: np.ndarray,
@@ -256,7 +758,6 @@ def calculate_portfolio_timeseries(
         returns_df: Asset daily returns DataFrame
         cov_matrix: Covariance matrix of daily returns
     """
-    tickers = list(base_prices_df.columns)
     shares_arr = np.array(shares, dtype=float)
 
     # Asset daily simple returns

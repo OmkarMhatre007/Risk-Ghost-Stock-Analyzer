@@ -1,0 +1,5 @@
+strategy,label,n_days,n_rebalances,annualized_return_pct,gross_annualized_return_pct,net_of_slippage_return_pct,cumulative_net_return_pct,annualized_volatility_pct,sharpe_ratio,sortino_ratio,calmar_ratio,max_drawdown_pct,var_95_pct,cvar_95_pct,avg_turnover_pct,total_slippage_drag_pct,annualized_slippage_bps
+equal_weight,Equal Weight (1/N),1882,89,25.57,25.61,25.57,447.55,18.61,1.074,1.533,0.775,-31.61,1.67,2.72,2.67,1.5,4.6
+heuristic_1step,1-Step Heuristic,1882,89,17.04,17.08,17.04,223.8,12.7,0.947,1.337,0.727,-22.71,1.14,1.86,2.83,0.92,4.4
+exact_rp_sample,Exact CCD RP (Sample),1882,89,15.31,15.36,15.31,189.81,11.45,0.91,1.282,0.754,-19.78,1.05,1.69,2.85,0.82,4.4
+liq_constrained_rp_lw,Liq.-Constrained RP (LW),1882,89,16.36,16.41,16.36,210.14,11.84,0.96,1.354,0.779,-20.36,1.06,1.75,2.79,0.85,4.3

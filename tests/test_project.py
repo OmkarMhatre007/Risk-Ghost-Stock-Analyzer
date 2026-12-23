@@ -36,54 +36,42 @@ import numpy as np
 import pandas as pd
 import pytest
 
-try:
-    from src.analytics import (
-        calculate_component_risk_contributions,
-        calculate_market_impact,
-        calculate_max_drawdown,
-        calculate_risk_contribution,
-        evaluate_rebalanced_portfolio,
-        format_days_to_exit,
-        rebalance_to_equal_risk,
-        run_monte_carlo,
-    )
-    from src.data_provider import (
-        InstrumentMetadata,
-        TickerNotFoundError,
-        UnsupportedInstrumentError,
-        fetch_fx_history,
-        fetch_historical_prices_and_volumes,
-        get_ticker_metadata,
-        search_company,
-    )
-    from src.portfolio_manager import (
-        analyze_portfolio,
-        parse_portfolio_csv,
-    )
-except ImportError:
-    from analytics import (
-        calculate_component_risk_contributions,
-        calculate_market_impact,
-        calculate_max_drawdown,
-        calculate_risk_contribution,
-        evaluate_rebalanced_portfolio,
-        format_days_to_exit,
-        rebalance_to_equal_risk,
-        run_monte_carlo,
-    )
-    from data_provider import (
-        InstrumentMetadata,
-        TickerNotFoundError,
-        UnsupportedInstrumentError,
-        fetch_fx_history,
-        fetch_historical_prices_and_volumes,
-        get_ticker_metadata,
-        search_company,
-    )
-    from portfolio_manager import (
-        analyze_portfolio,
-        parse_portfolio_csv,
-    )
+from src.analytics import (
+    DEFAULT_RISK_FREE_RATES,
+    calculate_component_risk_contributions,
+    calculate_market_impact,
+    calculate_max_drawdown,
+    calculate_portfolio_health_score,
+    calculate_risk_adjusted_ratios,
+    calculate_risk_contribution,
+    calculate_var_cvar,
+    estimate_covariance,
+    evaluate_rebalanced_portfolio,
+    format_days_to_exit,
+    rebalance_heuristic_1step,
+    rebalance_to_equal_risk,
+    run_monte_carlo,
+    solve_liquidity_constrained_risk_parity,
+    solve_risk_parity_ccd,
+)
+from src.backtester import (
+    SUPPORTED_STRATEGIES,
+    run_walk_forward_backtest,
+)
+from src.data_provider import (
+    CRISIS_PRESETS,
+    InstrumentMetadata,
+    TickerNotFoundError,
+    UnsupportedInstrumentError,
+    fetch_fx_history,
+    fetch_historical_prices_and_volumes,
+    get_ticker_metadata,
+    search_company,
+)
+from src.portfolio_manager import (
+    analyze_portfolio,
+    parse_portfolio_csv,
+)
 from project import (
     load_portfolio,
 )
@@ -529,4 +517,216 @@ def test_monte_carlo_cholesky_psd_guarantee():
     assert mc["paths"].shape == (50, 21)
     assert not np.isnan(mc["paths"]).any()
     assert mc["p5_final_return"] <= mc["p95_final_return"]
+
+
+# =============================================================================
+# 5. Phase 1 Quantitative Engine Upgrade Tests
+# =============================================================================
+def test_ccd_equal_risk_contributions():
+    """
+    Verifies Spinu CCD exact Risk Parity converges so every asset contributes
+    100/N % of portfolio risk within 1e-3 percentage points.
+    """
+    vols = np.array([0.012, 0.025, 0.018, 0.035])
+    corr = np.array([
+        [1.00, 0.45, 0.20, 0.30],
+        [0.45, 1.00, 0.15, 0.65],
+        [0.20, 0.15, 1.00, -0.10],
+        [0.30, 0.65, -0.10, 1.00],
+    ])
+    cov = np.outer(vols, vols) * corr
+
+    w_ccd = solve_risk_parity_ccd(cov, tol=1e-10, max_iter=1000)
+    assert np.isclose(np.sum(w_ccd), 1.0, atol=1e-9)
+    assert np.all(w_ccd > 0.0)
+
+    rc_pct = calculate_risk_contribution(w_ccd, cov)
+    target = 100.0 / len(vols)
+    assert np.allclose(rc_pct, target, atol=1e-3), f"Expected {target}% each, got {rc_pct}"
+
+
+def test_adv_cap_enforced():
+    """
+    Verifies that liquidity-constrained SLSQP Risk Parity strictly enforces
+    w_i <= u_i for a low-ADV asset while summing to 1.0.
+    """
+    vols = np.array([0.015, 0.020, 0.018, 0.012, 0.022])
+    corr = np.array([
+        [1.0, 0.2, 0.1, 0.0, 0.15],
+        [0.2, 1.0, 0.3, 0.1, 0.25],
+        [0.1, 0.3, 1.0, 0.2, 0.20],
+        [0.0, 0.1, 0.2, 1.0, 0.10],
+        [0.15, 0.25, 0.20, 0.10, 1.0],
+    ])
+    cov = np.outer(vols, vols) * corr
+
+    prices = np.array([100.0, 100.0, 100.0, 100.0, 100.0])
+    # Asset 3 is illiquid: adv=1000 shares -> 0.20 * 1000 * 5 * 100 / 2_000_000 = 0.05 (5%)
+    adv = np.array([500_000.0, 500_000.0, 500_000.0, 1_000.0, 500_000.0])
+    portfolio_value = 2_000_000.0
+    max_days = 5.0
+    max_weight = 0.30
+
+    expected_u = np.minimum(max_weight, (0.20 * adv * max_days * prices) / portfolio_value)
+    assert np.isclose(expected_u[3], 0.05, atol=1e-9)
+
+    w_liq = solve_liquidity_constrained_risk_parity(
+        cov_matrix=cov,
+        prices=prices,
+        adv=adv,
+        portfolio_value=portfolio_value,
+        max_days_to_exit=max_days,
+        max_weight=max_weight,
+    )
+
+    assert np.isclose(np.sum(w_liq), 1.0, atol=1e-6)
+    assert np.all(w_liq >= -1e-12)
+    assert np.all(w_liq <= expected_u + 1e-8), f"Weights {w_liq} violated upper bounds {expected_u}"
+    assert w_liq[3] <= 0.05 + 1e-8
+
+
+def test_var_cvar_ordering():
+    """
+    Verifies Historical CVaR >= Historical VaR >= 0 across synthetic return series.
+    """
+    rng = np.random.default_rng(7)
+    returns = rng.normal(loc=0.0005, scale=0.02, size=500)
+    # Inject a few tail crashes to stress CVaR > VaR
+    returns[:5] = [-0.08, -0.06, -0.09, -0.07, -0.055]
+
+    metrics = calculate_var_cvar(returns, confidence=0.95)
+    var_95 = metrics["historical_var_pct"]
+    cvar_95 = metrics["historical_cvar_pct"]
+    param_var_95 = metrics["parametric_var_pct"]
+
+    assert cvar_95 >= var_95 >= 0.0
+    assert param_var_95 >= 0.0
+
+    # All-positive synthetic series must clamp VaR/CVaR at >= 0
+    pos_metrics = calculate_var_cvar(np.array([0.01, 0.02, 0.03, 0.015]), confidence=0.95)
+    assert pos_metrics["historical_cvar_pct"] >= pos_metrics["historical_var_pct"] >= 0.0
+
+
+def test_health_score_bounds():
+    """
+    Verifies composite health score stays within [0, 100] and all 4 sub-scores
+    stay within [0, 25] under extreme good, balanced, and extreme bad inputs.
+    """
+    sub_keys = [
+        "concentration_score",
+        "liquidity_score",
+        "tail_risk_score",
+        "efficiency_score",
+    ]
+    scenarios = [
+        # Excellent balanced portfolio
+        (np.array([25.0, 25.0, 25.0, 25.0]), np.array([0.25] * 4), 0.1, 0.05, 0.5, 3.0),
+        # Moderate portfolio
+        (np.array([40.0, 30.0, 20.0, 10.0]), np.array([0.25] * 4), 3.0, 1.5, 3.5, 0.8),
+        # Extreme distressed portfolio
+        (np.array([100.0, 0.0, 0.0, 0.0]), np.array([0.85, 0.05, 0.05, 0.05]), 50.0, 25.0, 20.0, -4.0),
+    ]
+    for rc_pct, weights, max_days, max_slip, cvar_95, sharpe in scenarios:
+        score = calculate_portfolio_health_score(
+            rc_pct=rc_pct,
+            weights=weights,
+            max_days_to_exit=max_days,
+            max_slippage_pct=max_slip,
+            cvar_95_pct=cvar_95,
+            sharpe_ratio=sharpe,
+        )
+        assert 0.0 <= score["total_score"] <= 100.0
+        for key in sub_keys:
+            assert 0.0 <= score[key] <= 25.0, f"{key} out of bounds: {score[key]}"
+
+
+def test_ledoit_wolf_psd():
+    """
+    Verifies Ledoit-Wolf (and EWMA / sample) covariance matrices are symmetric
+    and positive semi-definite even on high-dimensional / short synthetic samples.
+    """
+    rng = np.random.default_rng(42)
+    dates = pd.date_range("2025-01-01", periods=20, freq="B")
+    # 10 assets, 20 observations (includes correlated columns)
+    data = rng.normal(0.0, 0.015, size=(20, 10))
+    data[:, 9] = data[:, 0] * 0.8 + data[:, 1] * 0.2  # Exact linear combination
+    ret_df = pd.DataFrame(data, index=dates, columns=[f"A{i}" for i in range(10)])
+
+    cov_lw = estimate_covariance(ret_df, method="ledoit_wolf")
+    assert cov_lw.shape == (10, 10)
+    assert np.allclose(cov_lw, cov_lw.T, atol=1e-12)
+    eigvals_lw = np.linalg.eigvalsh(cov_lw)
+    assert np.all(eigvals_lw >= -1e-12), f"Ledoit-Wolf not PSD: min eig = {eigvals_lw.min()}"
+
+    cov_ewma = estimate_covariance(ret_df, method="ewma")
+    assert np.allclose(cov_ewma, cov_ewma.T, atol=1e-12)
+    assert np.all(np.linalg.eigvalsh(cov_ewma) >= -1e-12)
+
+    assert rebalance_heuristic_1step is rebalance_to_equal_risk
+    assert "2008_gfc" in CRISIS_PRESETS and "TSLA" not in CRISIS_PRESETS["2008_gfc"]["tickers"]
+    assert "USD" in DEFAULT_RISK_FREE_RATES
+    ratios = calculate_risk_adjusted_ratios(ret_df["A0"], rf_annual=DEFAULT_RISK_FREE_RATES["USD"])
+    assert np.isfinite(ratios["sharpe_ratio"])
+    assert np.isfinite(ratios["sortino_ratio"])
+
+
+def test_zero_lookahead_backtest():
+    """
+    Strictly verifies zero lookahead bias in the rolling walk-forward backtester:
+    mutating ALL prices and volumes strictly after day t must NOT alter weights
+    or realized returns on or before day t for any strategy.
+    """
+    rng = np.random.default_rng(12345)
+    n_days = 160
+    n_assets = 5
+    dates = pd.date_range("2022-01-03", periods=n_days, freq="B")
+    tickers = ["A", "B", "C", "D", "E"]
+
+    rets = rng.normal(0.0004, 0.015, size=(n_days, n_assets))
+    prices = 100.0 * np.exp(np.cumsum(rets, axis=0))
+    volumes = rng.uniform(50_000.0, 500_000.0, size=(n_days, n_assets))
+    volumes[:, 3] = 2_000.0  # Illiquid asset to exercise ADV cap
+
+    close_orig = pd.DataFrame(prices, index=dates, columns=tickers)
+    vol_orig = pd.DataFrame(volumes, index=dates, columns=tickers)
+
+    # Mutate strictly AFTER cutoff day index 110 (e.g., catastrophic crash + volume spike)
+    cutoff_idx = 110
+    cutoff_date = dates[cutoff_idx]
+    close_mut = close_orig.copy()
+    vol_mut = vol_orig.copy()
+    close_mut.iloc[cutoff_idx + 1 :] = close_mut.iloc[cutoff_idx + 1 :] * 0.25
+    vol_mut.iloc[cutoff_idx + 1 :] = vol_mut.iloc[cutoff_idx + 1 :] * 50.0
+
+    kwargs = dict(
+        strategies=list(SUPPORTED_STRATEGIES),
+        lookback_days=60,
+        adv_window=20,
+        rebalance_every=15,
+        initial_capital=1_000_000.0,
+        max_days_to_exit=5.0,
+        max_weight=0.35,
+    )
+    res_orig = run_walk_forward_backtest(close_orig, vol_orig, **kwargs)
+    res_mut = run_walk_forward_backtest(close_mut, vol_mut, **kwargs)
+
+    # Every return and weight on or before cutoff_date must match identically
+    for strat in SUPPORTED_STRATEGIES:
+        r_orig = res_orig.daily_returns.loc[:cutoff_date, strat]
+        r_mut = res_mut.daily_returns.loc[:cutoff_date, strat]
+        assert np.allclose(r_orig.values, r_mut.values, atol=1e-12, rtol=0.0), (
+            f"Lookahead detected in returns for strategy '{strat}'"
+        )
+
+        w_orig = res_orig.weights_history[strat].loc[:cutoff_date]
+        w_mut = res_mut.weights_history[strat].loc[:cutoff_date]
+        assert np.allclose(w_orig.values, w_mut.values, atol=1e-12, rtol=0.0), (
+            f"Lookahead detected in weights for strategy '{strat}'"
+        )
+
+    # Sanity: after cutoff_date, mutated crash MUST diverge
+    assert not np.allclose(
+        res_orig.daily_returns.loc[cutoff_date:, "equal_weight"].iloc[1:].values,
+        res_mut.daily_returns.loc[cutoff_date:, "equal_weight"].iloc[1:].values,
+    )
 

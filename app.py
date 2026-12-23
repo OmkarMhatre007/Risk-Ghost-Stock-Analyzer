@@ -50,15 +50,22 @@ import pandas as pd
 import streamlit as st
 
 from src.analytics import (
+    DEFAULT_RISK_FREE_RATES,
     calculate_component_risk_contributions,
     calculate_market_impact,
     calculate_max_drawdown,
+    calculate_portfolio_health_score,
     calculate_portfolio_timeseries,
+    calculate_risk_adjusted_ratios,
     calculate_risk_contribution,
+    calculate_var_cvar,
+    estimate_covariance,
     evaluate_rebalanced_portfolio,
     format_days_to_exit,
-    rebalance_to_equal_risk,
+    rebalance_heuristic_1step,
     run_monte_carlo,
+    solve_liquidity_constrained_risk_parity,
+    solve_risk_parity_ccd,
 )
 from src.charts import (
     plot_capital_vs_risk,
@@ -68,11 +75,14 @@ from src.charts import (
     plot_monte_carlo,
 )
 from src.data_provider import (
+    CRISIS_PRESETS,
+    DEFAULT_ADV_WINDOW,
     FXConversionError,
     InsufficientDataError,
     MarketDataError,
     TickerNotFoundError,
     UnsupportedInstrumentError,
+    calculate_trailing_adv,
     fetch_fx_history,
     fetch_historical_prices_and_volumes,
     search_company,
@@ -599,18 +609,22 @@ st.markdown(
 @st.cache_data(ttl=3600, max_entries=50, show_spinner=False)
 def fetch_cached_public_market_data(
     tickers_tuple: tuple[str, ...],
-    period: str = "60d",
+    period: str = "252d",
     interval: str = "1d",
+    start_date: str | None = None,
+    end_date: str | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, dict], str]:
     """
     Public market data cache.
     Caches only public ticker data (Closes, Volumes, Metadata), NOT private user quantities.
-    Keyed on symbols, period, and interval with a 1-hour TTL.
+    Keyed on symbols, window/dates, and interval with a 1-hour TTL.
     """
     close_df, volume_df, meta_map, fetch_time = fetch_historical_prices_and_volumes(
         tickers=list(tickers_tuple),
         period=period,
         interval=interval,
+        start_date=start_date,
+        end_date=end_date,
     )
     meta_serialized = {
         k: {
@@ -632,10 +646,55 @@ def fetch_cached_public_market_data(
 def fetch_cached_fx_history(
     from_curr: str,
     to_curr: str,
-    period: str = "60d",
+    period: str = "252d",
+    start_date: str | None = None,
+    end_date: str | None = None,
 ) -> pd.Series:
     """Cached public foreign exchange rates."""
-    return fetch_fx_history(from_currency=from_curr, to_currency=to_curr, period=period)
+    return fetch_fx_history(
+        from_currency=from_curr,
+        to_currency=to_curr,
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
+def _sanitize_holdings_df(df: pd.DataFrame) -> list[tuple[str, float]]:
+    """
+    Cleans edited holdings rows:
+    - Safely skips None / NaN / blank tickers and non-positive or NaN share counts.
+    - Merges duplicate tickers by summing their shares so DataFrame column lookups remain 1D.
+    """
+    merged: dict[str, float] = {}
+    for _, row in df.iterrows():
+        raw_t = row.get("ticker")
+        raw_q = row.get("shares")
+        if raw_t is None or pd.isna(raw_t) or raw_q is None or pd.isna(raw_q):
+            continue
+        t_str = str(raw_t).strip().upper()
+        if not t_str or t_str in ("NAN", "NONE"):
+            continue
+        try:
+            q_val = float(raw_q)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(q_val) or q_val <= 0.0:
+            continue
+        merged[t_str] = merged.get(t_str, 0.0) + q_val
+    return list(merged.items())
+
+
+def _merge_holding_into_state(ticker: str, shares: float) -> None:
+    """Appends a holding or adds shares if the ticker already exists."""
+    clean_t = ticker.strip().upper()
+    if not clean_t or shares <= 0.0:
+        return
+    for item in st.session_state.holdings_list:
+        if str(item.get("ticker", "")).strip().upper() == clean_t:
+            item["shares"] = float(item.get("shares", 0.0)) + float(shares)
+            return
+    st.session_state.holdings_list.append({"ticker": clean_t, "shares": float(shares)})
 
 
 # -----------------------------------------------------------------------------
@@ -664,6 +723,15 @@ if "search_results" not in st.session_state:
 
 if "search_query" not in st.session_state:
     st.session_state.search_query = ""
+
+if "active_preset_key" not in st.session_state:
+    st.session_state.active_preset_key = None
+
+if "custom_start_date" not in st.session_state:
+    st.session_state.custom_start_date = None
+
+if "custom_end_date" not in st.session_state:
+    st.session_state.custom_end_date = None
 
 
 # -----------------------------------------------------------------------------
@@ -699,28 +767,21 @@ st.markdown("<div style='height: 16px;'></div>", unsafe_allow_html=True)
 # =============================================================================
 if selected_view == "Portfolio Diagnostic":
 
-    # Apple Careers Editorial Hero Section (Multi-Color Gradient Typography)
+    # Compact Editorial Hero Header (keeps inline portfolio builder above the fold)
     st.markdown(
         """
-        <div style="padding-top: 12px; margin-bottom: 32px;">
-            <div class="hero-eyebrow">
-                <span style="display:inline-block; width:9px; height:9px; border-radius:50%; background:#2997ff; margin-right:8px; vertical-align:middle;"></span>
+        <div style="padding-top: 4px; margin-bottom: 18px;">
+            <div class="hero-eyebrow" style="font-size:0.9rem; margin-bottom:6px;">
+                <span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:#2997ff; margin-right:8px; vertical-align:middle;"></span>
                 QUANTITATIVE FINANCE
             </div>
-            <div class="hero-headline">
+            <div class="hero-headline" style="font-size:2.75rem; margin-bottom:10px; line-height:1.08;">
                 Your portfolio's <span class="gradient-aurora">true risk</span> may be <span class="gradient-sunset">invisible.</span>
             </div>
-            <div class="hero-columns">
-                <div class="hero-body-text">
-                    Traditional retail brokerage dashboards display only nominal capital weight percentages 
-                    and screen execution prices &mdash; obscuring how correlated, high-volatility equities 
-                    quietly account for 60% to 90% of your total portfolio variance.
-                </div>
-                <div class="hero-body-text">
-                    Risk Ghost uses <span style="color:#64d2ff; font-weight:600;">Euler homogeneous risk decomposition</span> and <span style="color:#ff9f0a; font-weight:600;">Almgren-Chriss market impact</span> 
-                    models to expose latent concentration risk, calculate actual execution liquidity, 
-                    and project covariance-aware Monte Carlo scenarios.
-                </div>
+            <div class="hero-body-text" style="font-size:0.98rem; max-width:920px;">
+                Expose latent concentration with <span style="color:#64d2ff; font-weight:600;">Euler risk decomposition</span>,
+                size exits with <span style="color:#ff9f0a; font-weight:600;">Almgren–Chriss liquidity caps</span>, and compare
+                exact <span style="color:#30d158; font-weight:600;">Risk Parity solvers</span> directly below.
             </div>
         </div>
         """,
@@ -728,118 +789,147 @@ if selected_view == "Portfolio Diagnostic":
     )
 
     # -------------------------------------------------------------------------
-    # Apple Careers 2x2 Showcase Cards (Multi-Color Accents)
+    # Inline Portfolio Builder (directly on the Home Page)
     # -------------------------------------------------------------------------
     st.markdown(
-        """
-        <div class="showcase-grid">
-            <div class="showcase-card">
-                <div>
-                    <div class="showcase-title"><span class="gradient-aurora">Euler Attribution</span></div>
-                    <div class="showcase-desc">
-                        Decompose total portfolio volatility into exact component risk contributions using Euler's theorem for linearly homogeneous functions.
-                    </div>
-                </div>
-                <div>
-                    <span class="badge-status badge-aurora">Variance Decomposition</span>
-                </div>
-            </div>
-            <div class="showcase-card">
-                <div>
-                    <div class="showcase-title"><span class="gradient-sunset">Liquidity Traps</span></div>
-                    <div class="showcase-desc">
-                        Identify execution friction by calculating Days to Liquidate under institutional 20% ADV rules and Almgren-Chriss square-root slippage.
-                    </div>
-                </div>
-                <div>
-                    <span class="badge-status badge-sunset">Market Microstructure</span>
-                </div>
-            </div>
-            <div class="showcase-card">
-                <div>
-                    <div class="showcase-title"><span class="gradient-amber">Concentration Alerts</span></div>
-                    <div class="showcase-desc">
-                        Detect Archegos-style vulnerabilities when top-2 assets monopolize 60% or more of total risk despite nominal diversification.
-                    </div>
-                </div>
-                <div>
-                    <span class="badge-status badge-danger">Archegos Guard</span>
-                </div>
-            </div>
-            <div class="showcase-card">
-                <div>
-                    <div class="showcase-title"><span class="gradient-violet">Monte Carlo Engine</span></div>
-                    <div class="showcase-desc">
-                        Project 1,000 correlated multi-asset return paths using empirical covariance Cholesky factorization over 60 trading days.
-                    </div>
-                </div>
-                <div>
-                    <span class="badge-status badge-violet">Covariance-Aware</span>
-                </div>
-            </div>
-        </div>
-        """,
+        "<div style='font-size:0.82rem; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:#86868b; margin-bottom:6px;'>One-Click Historical Crisis Stress Tests &amp; Presets</div>",
         unsafe_allow_html=True,
     )
+    cp1, cp2, cp3, cp4, cp5 = st.columns(5)
+    with cp1:
+        if st.button("2008 GFC", key="preset_2008_gfc", use_container_width=True):
+            preset = CRISIS_PRESETS["2008_gfc"]
+            st.session_state.holdings_list = [{"ticker": t, "shares": 100.0} for t in preset["tickers"]]
+            st.session_state.active_preset_key = "2008_gfc"
+            st.session_state.custom_start_date = str(preset["start_date"])
+            st.session_state.custom_end_date = str(preset["end_date"])
+            st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+            st.session_state["imported_success_msg"] = None
+            st.rerun()
+    with cp2:
+        if st.button("2020 COVID-19", key="preset_2020_covid", use_container_width=True):
+            preset = CRISIS_PRESETS["2020_covid"]
+            st.session_state.holdings_list = [{"ticker": t, "shares": 100.0} for t in preset["tickers"]]
+            st.session_state.active_preset_key = "2020_covid"
+            st.session_state.custom_start_date = str(preset["start_date"])
+            st.session_state.custom_end_date = str(preset["end_date"])
+            st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+            st.session_state["imported_success_msg"] = None
+            st.rerun()
+    with cp3:
+        if st.button("Jan 2025 AI Selloff", key="preset_2025_ai", use_container_width=True):
+            preset = CRISIS_PRESETS["2025_ai_selloff"]
+            st.session_state.holdings_list = [{"ticker": t, "shares": 100.0} for t in preset["tickers"]]
+            st.session_state.active_preset_key = "2025_ai_selloff"
+            st.session_state.custom_start_date = str(preset["start_date"])
+            st.session_state.custom_end_date = str(preset["end_date"])
+            st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+            st.session_state["imported_success_msg"] = None
+            st.rerun()
+    with cp4:
+        if st.button("Tech Giants (US)", key="preset_tech", use_container_width=True):
+            st.session_state.holdings_list = [
+                {"ticker": "NVDA", "shares": 80.0},
+                {"ticker": "TSLA", "shares": 100.0},
+                {"ticker": "MSFT", "shares": 150.0},
+                {"ticker": "AAPL", "shares": 120.0},
+                {"ticker": "GOOGL", "shares": 60.0},
+            ]
+            st.session_state.active_preset_key = None
+            st.session_state.custom_start_date = None
+            st.session_state.custom_end_date = None
+            st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+            st.session_state["imported_success_msg"] = None
+            st.rerun()
+    with cp5:
+        if st.button("Global Mixed FX", key="preset_global", use_container_width=True):
+            st.session_state.holdings_list = [
+                {"ticker": "AAPL", "shares": 100.0},
+                {"ticker": "VOD.L", "shares": 800.0},
+                {"ticker": "RELIANCE.NS", "shares": 40.0},
+            ]
+            st.session_state.active_preset_key = None
+            st.session_state.custom_start_date = None
+            st.session_state.custom_end_date = None
+            st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+            st.session_state["imported_success_msg"] = None
+            st.rerun()
 
-    # -------------------------------------------------------------------------
-    # Portfolio Input & Controls
-    # -------------------------------------------------------------------------
-    with st.expander("Configure Portfolio & Base Currency", expanded=True):
-        col_p1, col_p2 = st.columns([2, 1])
-
-        with col_p1:
-            st.markdown("##### Portfolio Holdings Table")
-            st.caption("Enter any Yahoo Finance ticker directly (e.g. AAPL, NVDA, RELIANCE.NS, VOD.L, 005930.KS).")
-
-            holdings_df = pd.DataFrame(st.session_state.holdings_list)
-            editor_key = f"holdings_editor_{st.session_state.get('editor_version', 0)}"
-            edited_df = st.data_editor(
-                holdings_df,
-                num_rows="dynamic",
-                use_container_width=True,
-                column_config={
-                    "ticker": st.column_config.TextColumn("Ticker Symbol", help="Yahoo Finance symbol"),
-                    "shares": st.column_config.NumberColumn("Shares / Units", min_value=0.01, step=1.0),
-                },
-                key=editor_key,
+    if st.session_state.active_preset_key:
+        active_p = CRISIS_PRESETS[st.session_state.active_preset_key]
+        col_banner, col_clear = st.columns([4, 1])
+        with col_banner:
+            st.markdown(
+                f"<div class='apple-info-banner' style='margin-top:8px; margin-bottom:10px; padding:10px 16px;'>"
+                f"<strong>Crisis Window Active:</strong> {active_p['label']} "
+                f"({st.session_state.custom_start_date} to {st.session_state.custom_end_date})</div>",
+                unsafe_allow_html=True,
             )
+        with col_clear:
+            st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+            if st.button("Live Window", key="clear_preset_btn", use_container_width=True):
+                st.session_state.active_preset_key = None
+                st.session_state.custom_start_date = None
+                st.session_state.custom_end_date = None
+                st.rerun()
 
-        with col_p2:
-            st.markdown("##### Base Reporting Currency")
-            base_currency = st.selectbox(
-                "Base Currency",
-                ["USD", "EUR", "GBP", "INR", "JPY", "CAD", "AUD", "CHF"],
-                index=0,
-                help="Historical prices and position values will be converted into this base currency.",
-            )
+    # Inline controls row: Base Currency, Lookback Window, Covariance Method
+    col_opt1, col_opt2, col_opt3 = st.columns(3)
+    with col_opt1:
+        base_currency = st.selectbox(
+            "Base Currency",
+            ["USD", "EUR", "GBP", "INR", "JPY", "CAD", "AUD", "CHF"],
+            index=0,
+            help="Prices, valuations, and risk-free rate are aligned to this reporting currency.",
+        )
+    with col_opt2:
+        lookback_window = st.selectbox(
+            "Lookback Window",
+            ["60d", "126d", "252d", "504d"],
+            index=2,
+            disabled=bool(st.session_state.custom_start_date),
+            help="Trailing trading days used for covariance, VaR/CVaR, and Sharpe/Sortino. Liquidity ADV always uses the trailing 30 trading days.",
+        )
+    with col_opt3:
+        cov_label = st.selectbox(
+            "Covariance Method",
+            ["Ledoit-Wolf", "Sample", "EWMA"],
+            index=0,
+            help="Ledoit-Wolf shrinkage improves conditioning on finite samples; EWMA emphasizes recent volatility (lambda=0.94).",
+        )
+    cov_method_key = {"Ledoit-Wolf": "ledoit_wolf", "Sample": "sample", "EWMA": "ewma"}[cov_label]
 
-            st.markdown("##### Quick Portfolio Presets")
-            col_preset_1, col_preset_2 = st.columns(2)
-            with col_preset_1:
-                if st.button("Tech Giants (US)", key="preset_tech", use_container_width=True):
-                    st.session_state.holdings_list = [
-                        {"ticker": "NVDA", "shares": 80.0},
-                        {"ticker": "TSLA", "shares": 100.0},
-                        {"ticker": "MSFT", "shares": 150.0},
-                        {"ticker": "AAPL", "shares": 120.0},
-                        {"ticker": "GOOGL", "shares": 60.0},
-                    ]
-                    st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
-                    st.session_state["imported_success_msg"] = None
-                    st.rerun()
-            with col_preset_2:
-                if st.button("Global Mixed FX", key="preset_global", use_container_width=True):
-                    st.session_state.holdings_list = [
-                        {"ticker": "AAPL", "shares": 100.0},
-                        {"ticker": "VOD.L", "shares": 800.0},
-                        {"ticker": "RELIANCE.NS", "shares": 40.0},
-                    ]
-                    st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
-                    st.session_state["imported_success_msg"] = None
-                    st.rerun()
+    # Inline compact Ticker + Shares Add Stock row + Data Editor
+    col_builder_left, col_builder_right = st.columns([2, 1])
+    with col_builder_left:
+        holdings_df = pd.DataFrame(st.session_state.holdings_list)
+        editor_key = f"holdings_editor_{st.session_state.get('editor_version', 0)}"
+        edited_df = st.data_editor(
+            holdings_df,
+            num_rows="dynamic",
+            use_container_width=True,
+            column_config={
+                "ticker": st.column_config.TextColumn("Ticker Symbol", help="Any valid Yahoo Finance symbol"),
+                "shares": st.column_config.NumberColumn("Shares / Units", min_value=0.01, step=1.0),
+            },
+            key=editor_key,
+        )
 
-            st.markdown("##### CSV Import")
+    with col_builder_right:
+        with st.form("inline_add_stock_form", clear_on_submit=True):
+            st.markdown("##### Add Stock Inline")
+            new_ticker = st.text_input("Ticker", placeholder="e.g. JPM, RELIANCE.NS, TLT")
+            new_shares = st.number_input("Shares", min_value=0.01, value=50.0, step=10.0)
+            add_submitted = st.form_submit_button("Add Stock", use_container_width=True)
+            if add_submitted and new_ticker.strip():
+                # Preserve current edits from data editor and merge duplicates cleanly
+                synced_pairs = _sanitize_holdings_df(edited_df)
+                st.session_state.holdings_list = [{"ticker": t_k, "shares": q_k} for t_k, q_k in synced_pairs]
+                _merge_holding_into_state(new_ticker, float(new_shares))
+                st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+                st.rerun()
+
+        with st.expander("Import Portfolio from CSV", expanded=False):
             uploaded_file = st.file_uploader(
                 "Upload Portfolio CSV",
                 type=["csv"],
@@ -851,10 +941,15 @@ if selected_view == "Portfolio Diagnostic":
                 if st.session_state.get("last_uploaded_csv_sig") != file_sig:
                     try:
                         parsed = parse_portfolio_csv(uploaded_file)
-                        st.session_state.holdings_list = [{"ticker": item[0], "shares": item[1]} for item in parsed]
+                        merged_csv: dict[str, float] = {}
+                        for sym, qty in parsed:
+                            clean_sym = sym.strip().upper()
+                            if clean_sym and qty > 0:
+                                merged_csv[clean_sym] = merged_csv.get(clean_sym, 0.0) + float(qty)
+                        st.session_state.holdings_list = [{"ticker": k, "shares": v} for k, v in merged_csv.items()]
                         st.session_state["last_uploaded_csv_sig"] = file_sig
                         st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
-                        st.session_state["imported_success_msg"] = f"Imported {len(parsed)} holdings successfully from {uploaded_file.name}."
+                        st.session_state["imported_success_msg"] = f"Imported {len(merged_csv)} holdings from {uploaded_file.name}."
                         st.rerun()
                     except Exception as e:
                         st.error(f"Failed to parse CSV: {e}")
@@ -865,13 +960,10 @@ if selected_view == "Portfolio Diagnostic":
             if st.session_state.get("imported_success_msg"):
                 st.success(st.session_state["imported_success_msg"])
 
-        # Ingest clean holdings
-        clean_holdings = []
-        for _, row in edited_df.iterrows():
-            t_str = str(row.get("ticker", "")).strip().upper()
-            q_val = float(row.get("shares", 0.0) or 0.0)
-            if t_str and q_val > 0:
-                clean_holdings.append((t_str, q_val))
+    # Ingest clean holdings (skips blank/NaN rows and merges duplicate tickers)
+    clean_holdings = _sanitize_holdings_df(edited_df)
+
+    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
     # -------------------------------------------------------------------------
     # Analysis Pipeline
@@ -881,16 +973,20 @@ if selected_view == "Portfolio Diagnostic":
     else:
         tickers = [h[0] for h in clean_holdings]
         shares = [h[1] for h in clean_holdings]
+        active_start = st.session_state.custom_start_date
+        active_end = st.session_state.custom_end_date
 
         analysis_error = None
         analysis_result = None
 
-        with st.spinner("Analyzing portfolio risk and liquidity online..."):
+        with st.spinner("Analyzing portfolio risk, tail risk, and liquidity online..."):
             try:
                 # 1. Fetch public market data using cached helper
                 close_df, volume_df, meta_map_raw, fetch_time = fetch_cached_public_market_data(
                     tickers_tuple=tuple(tickers),
-                    period="60d",
+                    period=lookback_window,
+                    start_date=active_start,
+                    end_date=active_end,
                 )
 
                 # 2. Multi-currency detection and historical FX alignment
@@ -907,31 +1003,61 @@ if selected_view == "Portfolio Diagnostic":
                         fx_series = fetch_cached_fx_history(
                             from_curr=t_curr,
                             to_curr=base_currency,
-                            period="60d",
+                            period=lookback_window,
+                            start_date=active_start,
+                            end_date=active_end,
+                        ).copy()
+                        if hasattr(fx_series.index, "tz") and fx_series.index.tz is not None:
+                            fx_series.index = fx_series.index.tz_localize(None)
+                        norm_target = (
+                            close_df.index.tz_localize(None)
+                            if hasattr(close_df.index, "tz") and close_df.index.tz is not None
+                            else close_df.index
                         )
-                        norm_target = close_df.index.tz_localize(None) if hasattr(close_df.index, "tz") and close_df.index.tz else close_df.index
                         fx_aligned = fx_series.reindex(norm_target).ffill(limit=5).bfill(limit=5)
+                        if fx_aligned.isna().any():
+                            raise FXConversionError(
+                                f"Missing FX rate observations when aligning {t_curr}/{base_currency} to trading calendar."
+                            )
+                        fx_aligned.index = close_df.index
                         base_prices_df[t] = close_df[t] * fx_aligned
                         fx_pairs.append(f"{t_curr}->{base_currency}")
 
                 # 3. Capital weights in base reporting currency
                 latest_base_prices = [float(base_prices_df[t].iloc[-1]) for t in tickers]
                 latest_local_prices = [float(close_df[t].iloc[-1]) for t in tickers]
-                pos_values = [s * p for s, p in zip(shares, latest_base_prices)]
+                pos_values = [s * p for s, p in zip(shares, latest_base_prices, strict=True)]
                 total_val = sum(pos_values)
                 weights = np.array([v / total_val if total_val > 0 else 1.0 / len(tickers) for v in pos_values])
 
-                # 4. Returns & Covariance matrix in base currency
-                port_val_series, returns_df, cov_matrix = calculate_portfolio_timeseries(base_prices_df, shares)
-                cov_arr = cov_matrix.values
+                # 4. Returns & selected Covariance Estimator (full return window)
+                port_val_series, returns_df, _ = calculate_portfolio_timeseries(base_prices_df, shares)
+                cov_arr = estimate_covariance(returns_df, method=cov_method_key)
+                cov_matrix = pd.DataFrame(cov_arr, index=returns_df.columns, columns=returns_df.columns)
                 daily_vols = returns_df.std().values
 
-                # 5. Euler Risk Decomposition
+                # 5. Tail Risk & Currency-Matched Risk-Adjusted Ratios
+                port_daily_returns = returns_df.values @ weights
+                var_cvar = calculate_var_cvar(port_daily_returns, confidence=0.95)
+                var_95_pct = var_cvar["historical_var_pct"]
+                cvar_95_pct = var_cvar["historical_cvar_pct"]
+                port_mdd_pct = calculate_max_drawdown(port_val_series.values)
+                rf_annual = DEFAULT_RISK_FREE_RATES.get(base_currency.upper(), 0.045)
+                ratios = calculate_risk_adjusted_ratios(
+                    port_daily_returns,
+                    rf_annual=rf_annual,
+                    max_drawdown_pct=port_mdd_pct,
+                )
+                sharpe_ratio = float(ratios["sharpe_ratio"])
+                sortino_ratio = float(ratios["sortino_ratio"])
+
+                # 6. Euler Risk Decomposition
                 port_vol, mrc, crc = calculate_component_risk_contributions(weights, cov_arr)
                 rc_pct = calculate_risk_contribution(weights, cov_arr)
 
-                # Bounded illustrative heuristic risk-balancing tilt
-                suggested_w = rebalance_to_equal_risk(rc_pct, weights, max_weight=0.30, min_weight=0.01)
+                # 7. Solvers: 1-Step Heuristic, Exact Spinu CCD, ADV-Constrained SLSQP RP
+                suggested_w = rebalance_heuristic_1step(rc_pct, weights, max_weight=0.30, min_weight=0.01)
+                ccd_weights = solve_risk_parity_ccd(cov_arr)
 
                 # Recalculate portfolio volatility and post-rebalance risk contributions
                 new_port_vol, new_crc, new_rc_pct = evaluate_rebalanced_portfolio(suggested_w, cov_arr)
@@ -939,8 +1065,22 @@ if selected_view == "Portfolio Diagnostic":
                 new_annualized_vol = new_port_vol * np.sqrt(252) * 100.0
                 vol_delta = new_annualized_vol - annualized_vol
 
-                # 6. Liquidity Diagnostics
-                adv_values = [float(volume_df[t].mean()) if t in volume_df else 0.0 for t in tickers]
+                # 8. Liquidity Diagnostics (trailing 30 trading-day ADV window)
+                adv_series = calculate_trailing_adv(volume_df, adv_window=DEFAULT_ADV_WINDOW)
+                adv_values = [float(adv_series[t]) if t in adv_series else 0.0 for t in tickers]
+
+                if total_val > 0.0:
+                    liq_rp_weights = solve_liquidity_constrained_risk_parity(
+                        cov_matrix=cov_arr,
+                        prices=np.array(latest_base_prices, dtype=float),
+                        adv=np.array(adv_values, dtype=float),
+                        portfolio_value=total_val,
+                        max_days_to_exit=5.0,
+                        max_weight=0.30,
+                    )
+                else:
+                    liq_rp_weights = ccd_weights.copy()
+
                 holding_items: list[HoldingItem] = []
                 knight_alert = False
 
@@ -1000,6 +1140,17 @@ if selected_view == "Portfolio Diagnostic":
                 else:
                     conc_tier = "Diversified Risk Distribution"
 
+                max_days = max((h.days_to_exit for h in holding_items), default=0.0)
+                max_slip = max((h.slippage_pct for h in holding_items), default=0.0)
+                health_score = calculate_portfolio_health_score(
+                    rc_pct=rc_pct,
+                    weights=weights,
+                    max_days_to_exit=max_days,
+                    max_slippage_pct=max_slip,
+                    cvar_95_pct=cvar_95_pct,
+                    sharpe_ratio=sharpe_ratio,
+                )
+
                 analysis_result = PortfolioAnalysisResult(
                     base_currency=base_currency,
                     total_valuation_base=total_val,
@@ -1021,6 +1172,13 @@ if selected_view == "Portfolio Diagnostic":
                     portfolio_value_history=port_val_series,
                     is_multi_currency=is_multi_curr,
                     fx_pairs_used=list(set(fx_pairs)),
+                    var_95_pct=var_95_pct,
+                    cvar_95_pct=cvar_95_pct,
+                    sharpe_ratio=sharpe_ratio,
+                    sortino_ratio=sortino_ratio,
+                    ccd_weights=ccd_weights,
+                    liq_rp_weights=liq_rp_weights,
+                    health_score=health_score,
                 )
             except (MarketDataError, TickerNotFoundError, UnsupportedInstrumentError, InsufficientDataError, FXConversionError) as err:
                 analysis_error = str(err)
@@ -1046,9 +1204,11 @@ if selected_view == "Portfolio Diagnostic":
 
         elif analysis_result:
             # Metadata Disclosure
+            obs_days = len(analysis_result.base_prices_df)
             st.caption(
                 f"Data Timestamp (UTC): {analysis_result.fetch_timestamp} • "
-                f"Historical daily data from Yahoo Finance • Non-executable diagnostic quotes"
+                f"Return Window: {obs_days} trading days ({cov_label} covariance) • "
+                f"Liquidity ADV Window: trailing {DEFAULT_ADV_WINDOW} trading days • Non-executable quotes"
             )
 
             if analysis_result.is_multi_currency:
@@ -1060,6 +1220,70 @@ if selected_view == "Portfolio Diagnostic":
                     </div>
                     """,
                     unsafe_allow_html=True,
+                )
+
+            # -----------------------------------------------------------------
+            # Composite 0–100 Portfolio Health Score Card
+            # -----------------------------------------------------------------
+            hs = analysis_result.health_score
+            if hs:
+                t_score = float(hs["total_score"])
+                if t_score >= 70.0:
+                    hs_color, hs_badge = "#30d158", "Strong"
+                elif t_score >= 45.0:
+                    hs_color, hs_badge = "#ff9f0a", "Moderate"
+                else:
+                    hs_color, hs_badge = "#ff453a", "Fragile"
+
+                col_hs_main, col_hs_bars = st.columns([1.15, 2.2])
+                with col_hs_main:
+                    st.markdown(
+                        f"""
+                        <div class="apple-card" style="height:100%;">
+                            <div class="metric-eyebrow">Composite Health Score (Heuristic)</div>
+                            <div class="metric-value" style="font-size:3.2rem; color:{hs_color} !important;">
+                                {t_score:.1f}<span class="metric-unit">/ 100</span>
+                            </div>
+                            <div class="metric-caption">
+                                <span class="badge-status" style="color:{hs_color} !important; border:1px solid {hs_color}; background:rgba(255,255,255,0.04);">{hs_badge}</span>
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                with col_hs_bars:
+                    conc_s = float(hs["concentration_score"])
+                    liq_s = float(hs["liquidity_score"])
+                    tail_s = float(hs["tail_risk_score"])
+                    eff_s = float(hs["efficiency_score"])
+
+                    def _bar_html(label: str, score: float, color: str) -> str:
+                        pct = min(max(score / 25.0 * 100.0, 0.0), 100.0)
+                        return (
+                            f"<div style='margin-bottom:10px;'>"
+                            f"<div style='display:flex; justify-content:space-between; font-size:0.84rem; margin-bottom:4px;'>"
+                            f"<span style='color:#f5f5f7; font-weight:600;'>{label}</span>"
+                            f"<span style='color:{color}; font-weight:700;'>{score:.1f} / 25</span></div>"
+                            f"<div style='background:#2c2c2e; border-radius:980px; height:8px; width:100%; overflow:hidden;'>"
+                            f"<div style='background:{color}; height:100%; width:{pct:.1f}%; border-radius:980px;'></div></div></div>"
+                        )
+
+                    st.markdown(
+                        f"""
+                        <div class="apple-card" style="padding:20px 24px !important; height:100%;">
+                            <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px 24px;">
+                                {_bar_html("Concentration", conc_s, "#64d2ff")}
+                                {_bar_html("Liquidity (30d ADV)", liq_s, "#30d158")}
+                                {_bar_html("Tail Risk (CVaR 95%)", tail_s, "#ff9f0a")}
+                                {_bar_html("Efficiency (Sharpe)", eff_s, "#bf5af2")}
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                st.caption(
+                    "Note: The 0–100 Composite Health Score is a transparent heuristic summary indicator "
+                    "(Concentration + Liquidity + Tail Risk + Efficiency, 25 pts each). It is not a credit rating or investment advice."
                 )
 
             # Apple-Style Multi-Color Financial Metric Cards
@@ -1130,6 +1354,54 @@ if selected_view == "Portfolio Diagnostic":
                     unsafe_allow_html=True,
                 )
 
+            # Tail Risk & Risk-Adjusted Efficiency Strip
+            rf_disp = DEFAULT_RISK_FREE_RATES.get(analysis_result.base_currency.upper(), 0.045) * 100.0
+            col_tr1, col_tr2, col_tr3, col_tr4 = st.columns(4)
+            with col_tr1:
+                st.markdown(
+                    f"""
+                    <div class="apple-card">
+                        <div class="metric-eyebrow" style="color:#ff9f0a !important;">HIST. VAR (95%, 1-DAY)</div>
+                        <div class="metric-value" style="color:#ff9f0a !important; font-size:2rem;">{analysis_result.var_95_pct:.2f}<span class="metric-unit">%</span></div>
+                        <div class="metric-caption">5th percentile daily loss</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            with col_tr2:
+                st.markdown(
+                    f"""
+                    <div class="apple-card">
+                        <div class="metric-eyebrow" style="color:#ff453a !important;">HIST. CVAR (95%, 1-DAY)</div>
+                        <div class="metric-value" style="color:#ff453a !important; font-size:2rem;">{analysis_result.cvar_95_pct:.2f}<span class="metric-unit">%</span></div>
+                        <div class="metric-caption">Expected Shortfall beyond VaR</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            with col_tr3:
+                st.markdown(
+                    f"""
+                    <div class="apple-card">
+                        <div class="metric-eyebrow" style="color:#64d2ff !important;">SHARPE RATIO (ANN.)</div>
+                        <div class="metric-value" style="color:#64d2ff !important; font-size:2rem;">{analysis_result.sharpe_ratio:.2f}</div>
+                        <div class="metric-caption">R<sub>f</sub> = {rf_disp:.2f}% ({analysis_result.base_currency})</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            with col_tr4:
+                st.markdown(
+                    f"""
+                    <div class="apple-card">
+                        <div class="metric-eyebrow" style="color:#bf5af2 !important;">SORTINO RATIO (ANN.)</div>
+                        <div class="metric-value" style="color:#bf5af2 !important; font-size:2rem;">{analysis_result.sortino_ratio:.2f}</div>
+                        <div class="metric-caption">Downside deviation vs R<sub>f</sub></div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
             if analysis_result.archegos_alert:
                 st.markdown(
                     f"""
@@ -1166,7 +1438,7 @@ if selected_view == "Portfolio Diagnostic":
 
             # Historical Drawdowns
             st.markdown("<div class='section-title'><span class='gradient-amber'>Historical Drawdown</span> Trajectories</div>", unsafe_allow_html=True)
-            st.markdown("<div class='section-subtitle'>60 trading-day historical peak-to-trough performance across holdings.</div>", unsafe_allow_html=True)
+            st.markdown(f"<div class='section-subtitle'>{len(analysis_result.base_prices_df)} trading-day historical peak-to-trough performance across holdings.</div>", unsafe_allow_html=True)
             fig_dd = plot_drawdown_history(analysis_result.base_prices_df)
             st.pyplot(fig_dd)
             plt.close(fig_dd)
@@ -1217,24 +1489,24 @@ if selected_view == "Portfolio Diagnostic":
                 st.caption("Based on institutional 20% ADV execution heuristic. Slippage includes a 0.05% (5 bps) baseline retail spread assumption for liquid equities, not zero market impact.")
 
             with col_rb:
-                st.markdown("<div class='section-title'><span class='gradient-mint'>Illustrative</span> Risk-Balancing</div>", unsafe_allow_html=True)
+                st.markdown("<div class='section-title'><span class='gradient-mint'>Risk Parity</span> Solver Comparison</div>", unsafe_allow_html=True)
                 st.caption(
-                    f"Illustrative heuristic tilt (max 30% position cap). "
-                    f"Tilts projected portfolio volatility from {analysis_result.annualized_portfolio_volatility_pct:.1f}% to "
-                    f"{analysis_result.rebalanced_annualized_volatility_pct:.1f}% ({analysis_result.rebalance_volatility_delta_pct:+.1f}%). "
-                    f"Evaluated against empirical covariance; not an exact non-linear equal-risk optimizer."
+                    f"Side-by-side weights using {cov_label} covariance and trailing {DEFAULT_ADV_WINDOW}d ADV caps (max 30% weight, max 5d exit). "
+                    f"1-Step Heuristic shifts annualized volatility from {analysis_result.annualized_portfolio_volatility_pct:.1f}% to "
+                    f"{analysis_result.rebalanced_annualized_volatility_pct:.1f}% ({analysis_result.rebalance_volatility_delta_pct:+.1f}%)."
                 )
 
                 rebal_display = []
-                for h in analysis_result.holdings:
-                    delta = h.suggested_weight_pct - h.weight_pct
+                for idx_h, h in enumerate(analysis_result.holdings):
+                    ccd_pct = float(analysis_result.ccd_weights[idx_h]) * 100.0 if idx_h < len(analysis_result.ccd_weights) else 0.0
+                    liq_pct = float(analysis_result.liq_rp_weights[idx_h]) * 100.0 if idx_h < len(analysis_result.liq_rp_weights) else 0.0
                     rebal_display.append({
                         "Ticker": h.ticker,
-                        "Current Wt": f"{h.weight_pct:.1f}%",
-                        "Current RC": f"{h.risk_contribution_pct:.1f}%",
-                        "Suggested Wt (30% Cap)": f"{h.suggested_weight_pct:.1f}%",
-                        "Target Adjustment": f"{delta:+.1f}%",
-                        "Projected RC": f"{h.projected_risk_contribution_pct:.1f}%",
+                        "Current Wt %": f"{h.weight_pct:.1f}%",
+                        "1-Step Heuristic %": f"{h.suggested_weight_pct:.1f}%",
+                        "Exact CCD %": f"{ccd_pct:.1f}%",
+                        "Liquidity-Constrained RP %": f"{liq_pct:.1f}%",
+                        "Current RC %": f"{h.risk_contribution_pct:.1f}%",
                     })
                 st.dataframe(pd.DataFrame(rebal_display), use_container_width=True)
 
@@ -1344,7 +1616,7 @@ elif selected_view == "Company Discovery":
                 st.caption(f"Type: {r['quote_type']}")
             with col_c5:
                 if st.button(f"Add {r['symbol']}", key=f"add_{r['symbol']}"):
-                    st.session_state.holdings_list.append({"ticker": r["symbol"], "shares": 10.0})
+                    _merge_holding_into_state(r["symbol"], 10.0)
                     st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
                     st.success(f"Added {r['symbol']} to portfolio.")
             st.markdown("<hr style='margin: 8px 0; border: none; border-bottom: 1px solid #2c2c2e;'>", unsafe_allow_html=True)
@@ -1394,18 +1666,24 @@ elif selected_view == "Methodology & Disclosures":
         $$RC_{\\%, i} = \\frac{w_i (\\Sigma W)_i}{\\sigma_p^2} \\times 100\\%$$
 
         ### 2. Market Impact & Liquidity Model
-        - **Days to Liquidate:** Based on the institutional prudence benchmark restricting daily selling volume to 20% of Average Daily Volume (ADV):
-          $$\\text{Days to Exit} = \\max\\left(1.0, \\frac{\\text{Shares}}{0.20 \\times \\text{ADV}}\\right)$$
-        - **Expected Slippage:** Modeled using the Almgren-Chriss square-root impact formulation with a 5 basis point baseline retail spread:
-          $$\\text{Slippage \\%} = 0.05 + 0.5 \\times \\sigma_{\\text{daily}} \\times \\sqrt{\\frac{\\text{Shares}}{\\text{ADV}}}$$
+        - **Days to Liquidate (trailing 30-day ADV window):** Preserves fractional trading days by default (`floor_to_one_day=False`):
+          $$\\text{Days to Exit} = \\frac{\\text{Shares}}{0.20 \\times \\text{ADV}_{30}}$$
+        - **Expected Slippage:** Modeled using the Almgren-Chriss square-root impact heuristic with a 5 basis point baseline retail spread:
+          $$\\text{Slippage \\%} = 0.05 + 0.5 \\times \\sigma_{\\text{daily}, \\%} \\times \\sqrt{\\frac{\\text{Shares}}{\\text{ADV}_{30}}}$$
           *Disclosure:* This slippage metric is an educational heuristic model, not a guaranteed broker execution quote.
 
-        ### 3. International FX Conversion & Subunits
+        ### 3. Risk Parity Solvers & Tail Risk
+        - **1-Step Heuristic (`rebalance_heuristic_1step`):** Uses damped square-root scaling `clip(sqrt(target_rc / rc_i), 0.5, 2.0)` (neutral `1.0` for `rc_i <= 0`, capped `1.5` for `0 < rc_i < 1%`), projected onto `[min_weight, max_weight]`.
+        - **Exact Unconstrained Risk Parity (`solve_risk_parity_ccd`):** Spinu (2013) Cyclical Coordinate Descent solving $0.5 x^T \\Sigma x - \\sum_i b_i \\ln(x_i)$, normalized as $w = x / \\sum x$.
+        - **Liquidity-Constrained Risk Parity (`solve_liquidity_constrained_risk_parity`):** SLSQP optimization minimizing $\\sum_i (RC_{\\%, i} - b_i \\cdot 100)^2$ subject to $0 \\le w_i \\le u_i$ where $u_i = \\min(\\text{max\\_weight}, \\frac{0.20 \\cdot \\text{ADV}_i \\cdot d_{\\max} \\cdot P_i}{V})$.
+        - **Tail Risk & Efficiency:** Historical 95% VaR/CVaR, Parametric Normal VaR, and annualized Sharpe/Sortino ratios using currency-matched risk-free rates.
+
+        ### 4. International FX Conversion & Subunits
         - Multi-currency portfolios convert historical prices into the user-selected reporting currency using daily exchange rate series from Yahoo Finance.
         - London Stock Exchange securities quoted in pence (`GBp` / `GBX`) are normalized to pounds (`GBP`) by dividing by 100.
         - Trading calendars are synchronized via bounded forward-filling (up to 2 trading days) to accommodate regional market holidays.
 
-        ### 4. Data Provider & Terms Disclosure
+        ### 5. Data Provider & Terms Disclosure
         - **Provider:** Market data is retrieved via the open-source `yfinance` library.
         - **Unofficial Status:** `yfinance` is an unofficial community library and is neither affiliated with nor endorsed by Yahoo Inc.
         - **Usage Terms:** Open-source licensing of the software does not grant unrestricted redistribution rights to underlying financial data. Historical quotes are intended strictly for personal research, diagnostic analysis, and computer science educational purposes.
@@ -1419,7 +1697,7 @@ elif selected_view == "Methodology & Disclosures":
 st.markdown(
     """
     <div class="apple-footer">
-        Risk Ghost &bull; Quantitative Portfolio Risk Diagnostic &bull; Inspired by Apple's Iconic Careers Design &bull; Built with Python & Streamlit
+        Risk Ghost Stock Analyzer &bull; Quantitative Portfolio Risk &amp; Liquidity Analytics &bull; Built with Python &amp; Streamlit
     </div>
     """,
     unsafe_allow_html=True,

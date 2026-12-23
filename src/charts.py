@@ -37,10 +37,7 @@ from matplotlib import ticker
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
 
-try:
-    from src.portfolio_manager import HoldingItem
-except ImportError:
-    from portfolio_manager import HoldingItem
+from src.portfolio_manager import HoldingItem
 
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -113,7 +110,7 @@ def plot_capital_vs_risk(holdings: list[HoldingItem]) -> Figure:
     # Risk Contribution bars: vibrant coral if risk dominates, mint green if hedge/negative, else electric blue
     risk_colors = [
         APPLE_CORAL if (r - w) >= 10.0 else (APPLE_GREEN if r < 0 else APPLE_BLUE)
-        for r, w in zip(risks, weights)
+        for r, w in zip(risks, weights, strict=True)
     ]
     bars_r = ax.barh(
         y - bar_height / 2,
@@ -330,7 +327,7 @@ def plot_liquidity_matrix(holdings: list[HoldingItem]) -> Figure:
     slippage = [h.slippage_pct for h in holdings]
     tickers = [h.ticker for h in holdings]
 
-    colors = [APPLE_CORAL if (d >= 5.0 or s >= 3.0) else APPLE_CYAN for d, s in zip(days, slippage)]
+    colors = [APPLE_CORAL if (d >= 5.0 or s >= 3.0) else APPLE_CYAN for d, s in zip(days, slippage, strict=True)]
 
     ax.scatter(days, slippage, color=colors, s=140, alpha=0.9, edgecolors="#ffffff", linewidth=0.6)
 
