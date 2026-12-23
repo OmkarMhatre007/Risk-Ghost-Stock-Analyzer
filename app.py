@@ -75,6 +75,15 @@ from src.charts import (
     plot_liquidity_matrix,
     plot_monte_carlo,
 )
+import importlib
+import src.data_provider as _dp_mod
+
+if not (
+    hasattr(_dp_mod, "find_dual_class_siblings_in_portfolio")
+    and hasattr(_dp_mod, "is_likely_exact_ticker")
+):
+    _dp_mod = importlib.reload(_dp_mod)
+
 from src.data_provider import (
     CRISIS_PRESETS,
     DEFAULT_ADV_WINDOW,
