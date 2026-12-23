@@ -68,9 +68,9 @@ Given normalized weights $w \in \mathbb{R}^n$ and covariance $\Sigma \in \mathbb
 
 $$\text{MRC}_i = \frac{(\Sigma w)_i}{\sigma_p}, \qquad \text{CRC}_i = w_i \cdot \text{MRC}_i, \qquad \sum_{i=1}^{n} \text{CRC}_i = \sigma_p$$
 
-$$RC_{\%, i} = \frac{\text{CRC}_i}{\sigma_p} \times 100\% = \frac{w_i (\Sigma w)_i}{w^T \Sigma w} \times 100\%, \qquad \sum_{i=1}^{n} RC_{\%, i} = 100\%$$
+$$RC_i = \frac{\text{CRC}_i}{\sigma_p} \times 100 = \frac{w_i (\Sigma w)_i}{w^T \Sigma w} \times 100, \qquad \sum_{i=1}^{n} RC_i = 100$$
 
-Note that negative cross-asset covariance can produce legitimate negative risk contributions ($RC_{\%, i} < 0$), identifying empirical portfolio hedges.
+Note that negative cross-asset covariance can produce legitimate negative risk contributions ($RC_i < 0$), identifying empirical portfolio hedges.
 
 ### 3.3 Market Impact & Days to Liquidate (`calculate_market_impact`)
 Liquidity metrics use a **trailing 30 trading-day ADV window** (`adv_window = 30`, decoupled from the covariance estimation window):
@@ -81,9 +81,9 @@ By default (`floor_to_one_day = False`), actual fractional trading days are pres
 
 $$\text{Days to Exit}_i = \frac{Q_i}{0.20 \times \text{ADV}_i}$$
 
-Expected execution slippage applies the Almgren–Chriss square-root heuristic with a 0.05% (5 bps) retail bid–ask spread baseline, where $\sigma_{\%, i}$ denotes daily volatility expressed in percentage points (i.e., $100 \times \sigma_{\text{daily}, i}$ when $\sigma_{\text{daily}, i} \le 1.0$):
+Expected execution slippage (in percentage points) applies the Almgren–Chriss square-root heuristic with a 0.05% (5 bps) retail bid–ask spread baseline, where $\sigma_i$ denotes daily volatility expressed in percentage points (i.e., $100 \times \sigma_{\text{daily}, i}$ when $\sigma_{\text{daily}, i} \le 1.0$):
 
-$$\text{Expected Slippage \%}_i = 0.05 + 0.5 \times \sigma_{\%, i} \times \sqrt{\frac{Q_i}{\text{ADV}_i}}$$
+$$\text{Expected Slippage}_i = 0.05 + 0.5 \times \sigma_i \times \sqrt{\frac{Q_i}{\text{ADV}_i}}$$
 
 *Disclosure:* Slippage is an illustrative market-impact heuristic rather than a live broker execution quote.
 
@@ -93,7 +93,7 @@ Three allocation algorithms are implemented and compared side by side:
 
 1. **1-Step Damped Heuristic Baseline (`rebalance_heuristic_1step`, alias of `rebalance_to_equal_risk`):**
    With target risk share $RC^* = 100 / n$, each holding receives a bounded multiplier $m_i$ that never inverts non-positive risk contributions:
-   $$m_i = \begin{cases} 1.0, & RC_{\%, i} \le 0 \\ 1.5, & 0 < RC_{\%, i} < 1.0 \\ \operatorname{clip}\!\left(\sqrt{\frac{RC^*}{RC_{\%, i}}},\; 0.5,\; 2.0\right), & RC_{\%, i} \ge 1.0 \end{cases}$$
+   $$m_i = \begin{cases} 1.0, & RC_i \le 0 \\ 1.5, & 0 < RC_i < 1.0 \\ \operatorname{clip}\!\left(\sqrt{\frac{RC^*}{RC_i}},\; 0.5,\; 2.0\right), & RC_i \ge 1.0 \end{cases}$$
    Raw weights $w_i^{\text{raw}} = w_i m_i / \sum_j w_j m_j$ are iteratively projected onto $[\text{eff\_min}, \text{eff\_max}]$ summing to 1.0, where $\text{eff\_max} = \max(w_{\max}, 1.05/n)$ and $\text{eff\_min} = \min(w_{\min}, 0.95/n)$.
 
 2. **Exact Unconstrained Risk Parity (`solve_risk_parity_ccd`):**
@@ -107,7 +107,7 @@ Three allocation algorithms are implemented and compared side by side:
    Computes per-asset ADV upper bounds in base currency for portfolio value $V$ and maximum exit horizon $d_{\max}$ (default 5.0 trading days, $w_{\max} = 0.30$):
    $$\text{adv\_cap}_i = \frac{0.20 \cdot \text{ADV}_i \cdot d_{\max} \cdot P_i}{V}, \qquad u_i = \min(w_{\max}, \text{adv\_cap}_i)$$
    If $\sum_i u_i < 1.0$, the solver relaxes $w_{\max}$ proportionally across assets with ADV headroom when $\sum_i \text{adv\_cap}_i \ge 1.0$; if even aggregate ADV capacity falls below 1.0, it scales bounds proportionally to restore feasibility and emits a `RuntimeWarning`. Normalized weights are solved via `scipy.optimize.minimize(..., method="SLSQP")`:
-   $$\min_{w} \sum_{i=1}^{n} \bigl(RC_{\%, i}(w) - 100 b_i\bigr)^2 \quad \text{s.t.} \quad \sum_{i=1}^{n} w_i = 1, \quad 0 \le w_i \le u_i$$
+   $$\min_{w} \sum_{i=1}^{n} \bigl(RC_i(w) - 100 b_i\bigr)^2 \quad \text{s.t.} \quad \sum_{i=1}^{n} w_i = 1, \quad 0 \le w_i \le u_i$$
 
 ### 3.5 Tail Risk & Currency-Matched Performance Ratios
 - **Historical VaR & CVaR (`calculate_var_cvar`, $\alpha = 1 - \text{confidence}$):**
@@ -115,8 +115,8 @@ Three allocation algorithms are implemented and compared side by side:
   Parametric Normal VaR is computed alongside as $\max(0, -100(\mu + \Phi^{-1}(\alpha)\sigma))$.
 - **Risk-Adjusted Ratios (`calculate_risk_adjusted_ratios`, 252 trading days/yr):**
   Using currency-matched annual risk-free rates (`USD`: 4.5%, `INR`: 6.5%, `EUR`: 3.0%, `GBP`: 4.5%), $r_{f,\text{daily}} = r_f / 252$, and $e_t = r_t - r_{f,\text{daily}}$:
-  $$\text{Sharpe} = \frac{\bar{e}}{\sigma_r}\sqrt{252}, \qquad \text{Sortino} = \frac{\bar{e}}{\sqrt{\operatorname{mean}(\min(e_t, 0)^2)}}\sqrt{252}, \qquad \text{Calmar} = \frac{\text{Ann. Return \%}}{|\text{MDD \%}|}$$
-- **Maximum Drawdown (`calculate_max_drawdown`):** $\text{MDD} = \min_t \frac{P_t - \max_{0 \le \tau \le t} P_\tau}{\max_{0 \le \tau \le t} P_\tau} \times 100\%$.
+  $$\text{Sharpe} = \frac{\bar{e}}{\sigma_r}\sqrt{252}, \qquad \text{Sortino} = \frac{\bar{e}}{\sqrt{\operatorname{mean}(\min(e_t, 0)^2)}}\sqrt{252}, \qquad \text{Calmar} = \frac{\text{Ann. Return}}{|\text{MDD}|}$$
+- **Maximum Drawdown (`calculate_max_drawdown`):** $\text{MDD} = \min_t \frac{P_t - \max_{0 \le \tau \le t} P_\tau}{\max_{0 \le \tau \le t} P_\tau} \times 100$.
 - **Monte Carlo Simulation (`run_monte_carlo`):** Generates 1,000 correlated 60-day paths via Cholesky factorization $\Sigma = LL^T$ (with eigenvalue clipping $\max(\lambda_i, 10^{-8})$ if empirical noise produces a non-PSD matrix).
 
 ---

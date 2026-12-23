@@ -108,8 +108,8 @@ $$
 $$
 
 $$
-\text{RC}_{\%, i} = \frac{\text{CRC}_i}{\sigma_p} \times 100\% = \frac{w_i (\mathbf{\Sigma} \mathbf{w})_i}{\mathbf{w}^T \mathbf{\Sigma} \mathbf{w}} \times 100\%, \qquad
-\sum_{i=1}^n \text{RC}_{\%, i} = 100\%
+\text{RC}_i = \frac{\text{CRC}_i}{\sigma_p} \times 100 = \frac{w_i (\mathbf{\Sigma} \mathbf{w})_i}{\mathbf{w}^T \mathbf{\Sigma} \mathbf{w}} \times 100, \qquad
+\sum_{i=1}^n \text{RC}_i = 100
 $$
 
 ### 3.2 Covariance Estimators (`estimate_covariance`)
@@ -123,14 +123,14 @@ Preserves actual fractional trading days by default (`floor_to_one_day=False`):
 
 $$
 \text{Days to Exit}_i = \frac{\text{Shares}_i}{0.20 \times \text{ADV}_{30, i}}, \qquad
-\text{Expected Slippage \%}_i = 0.05 + 0.5 \times \sigma_{\%, i} \times \sqrt{\frac{\text{Shares}_i}{\text{ADV}_{30, i}}}
+\text{Expected Slippage}_i = 0.05 + 0.5 \times \sigma_i \times \sqrt{\frac{\text{Shares}_i}{\text{ADV}_{30, i}}}
 $$
 
 *Note: Slippage is an illustrative heuristic (5 bps retail spread baseline + square-root impact), not a guaranteed broker execution quote.*
 
 ### 3.4 Risk Parity Solvers
 
-1. **1-Step Damped Heuristic (`rebalance_heuristic_1step`):** Uses $\text{clip}(\sqrt{\text{Target RC} / \text{RC}_i}, 0.5, 2.0)$ (neutral $1.0\times$ for $\text{RC}_i \le 0$, capped $1.5\times$ for $0 < \text{RC}_i < 1\%$), projected onto $[w_{\min}, w_{\max}]$.
+1. **1-Step Damped Heuristic (`rebalance_heuristic_1step`):** Uses $\text{clip}(\sqrt{\text{Target RC} / \text{RC}_i}, 0.5, 2.0)$ (neutral $1.0\times$ for $\text{RC}_i \le 0$, capped $1.5\times$ for $0 < \text{RC}_i < 1$), projected onto $[w_{\min}, w_{\max}]$.
 2. **Exact Unconstrained Risk Parity (`solve_risk_parity_ccd`):** Spinu (2013) Cyclical Coordinate Descent solving $\min_{x > 0} \frac{1}{2} x^T \Sigma x - \sum_i b_i \ln(x_i)$ with exact updates (no clamping on $x_i$):
 
 $$
@@ -139,7 +139,7 @@ x_i \leftarrow \frac{-c_i + \sqrt{c_i^2 + 4 \Sigma_{ii} b_i}}{2 \Sigma_{ii}}, \q
 w = \frac{x}{\sum_j x_j}
 $$
 
-3. **Liquidity-Constrained Risk Parity (`solve_liquidity_constrained_risk_parity`):** SLSQP minimizing $\sum_i (\text{RC}_{\%, i}(w) - 100 b_i)^2$ subject to $\sum_i w_i = 1$ and $0 \le w_i \le u_i$, where:
+3. **Liquidity-Constrained Risk Parity (`solve_liquidity_constrained_risk_parity`):** SLSQP minimizing $\sum_i (\text{RC}_i(w) - 100 b_i)^2$ subject to $\sum_i w_i = 1$ and $0 \le w_i \le u_i$, where:
 
 $$
 u_i = \min\!\left(w_{\max},\; \frac{0.20 \cdot \text{ADV}_{30, i} \cdot d_{\max} \cdot P_i}{V}\right)
