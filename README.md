@@ -3,192 +3,209 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Live App](https://img.shields.io/badge/Live%20App-Streamlit%20Cloud-FF4B4B?logo=streamlit)](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Tests Passing](https://img.shields.io/badge/tests-24%20passed-brightgreen.svg)](tests/)
+[![Tests Passing](https://img.shields.io/badge/tests-30%20passed-brightgreen.svg)](tests/)
 
-#### Video Demo: Upcoming...
-#### Research Paper: [Read the full academic methodology report (docs/REPORT.md)](docs/REPORT.md)
-#### Live App: [Visit App](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
+#### Live App: [https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
+#### Research Report: [Read the full methodology & empirical results report (`docs/REPORT.md`)](docs/REPORT.md)
+
 ---
 
 ## 1. Project Overview
 
-Retail portfolio dashboards typically show only **Weight %** (capital allocation) and **Current Price**. However, this simplicity conceals two critical portfolio risks:
+Retail portfolio dashboards typically display only **Weight %** (capital allocation) and **Current Price**. That simplicity conceals two critical portfolio risks:
 
-1. **Concentration Risk:** An investor holding 3–5 stocks might assume equal nominal weights guarantee diversification. In reality, a volatile and correlated stock can contribute **50% to 90% of total portfolio risk** (Euler homogeneous risk decomposition).
-2. **Liquidity Illusion:** Selling quantities relative to **Average Daily Volume (ADV)** moves market price against the investor, causing liquidation delays and execution slippage (Almgren-Chriss square-root impact heuristic).
+1. **Latent Concentration Risk:** An investor holding several stocks often assumes equal nominal weights guarantee diversification. In reality, volatile and positively correlated assets can contribute **50% to 90% of total portfolio variance** (Euler homogeneous risk decomposition).
+2. **Liquidity Illusion:** Selling positions large relative to **Average Daily Volume (ADV)** moves prices against the investor, causing liquidation delays and execution slippage (Almgren–Chriss square-root impact heuristic).
 
-**Risk Ghost Stock Analyzer** evaluates multi-asset portfolios against empirical price and volume data retrieved **online via Yahoo Finance**. It provides both an interactive web platform (featuring an original, Apple Careers-inspired minimalist aesthetic) and a command-line interface (CLI) to compute:
-* Capital Weight % vs. True Risk Contribution % (Euler Decomposition, including empirical hedge detection)
-* Heuristic Liquidity Metrics (Days to Exit & Expected Slippage %)
-* Illustrative Bounded Risk-Balancing Adjustment (with position-weight caps & post-tilt risk evaluation)
-* 60-Day Peak-to-Trough Historical Drawdown
-* Asset Return Correlation Heatmap
-* Covariance-Aware Multivariate Monte Carlo Scenarios (guaranteed PSD via spectral decomposition)
+**Risk Ghost Stock Analyzer** evaluates multi-asset portfolios against live online price and volume data retrieved via Yahoo Finance (`yfinance`). It provides an interactive Streamlit web platform, a command-line interface (CLI), and a reproducible **strict zero-lookahead walk-forward backtester** to compute:
+
+* **Euler Risk Attribution:** Capital Weight % vs. Marginal, Component, and Percentage Risk Contribution (including empirical hedge detection where RC < 0)
+* **Covariance Estimation:** Ledoit–Wolf shrinkage (default), Sample, and finite-sample normalized EWMA (`λ = 0.94`)
+* **Liquidity & Market Impact:** Trailing 30-trading-day ADV, fractional Days to Exit (`20% ADV` participation cap), and Almgren–Chriss square-root slippage %
+* **Tail Risk & Efficiency:** Historical 95% VaR, Historical 95% CVaR (Expected Shortfall), Parametric Normal VaR, and currency-matched annualized Sharpe, Sortino, and Calmar ratios
+* **Three Risk Parity Solvers (Side-by-Side):**
+  1. Damped 1-Step Heuristic (`rebalance_heuristic_1step`, baseline alias of `rebalance_to_equal_risk`)
+  2. Exact Unconstrained Risk Parity via **Spinu (2013) Cyclical Coordinate Descent (CCD)**
+  3. **Liquidity-Constrained Risk Parity** via **SLSQP** with per-asset ADV exit-horizon caps and weight caps
+* **Composite 0–100 Health Score (UI Heuristic):** Four equally weighted sub-scores (0–25 each): Concentration, Liquidity, Tail Risk, and Efficiency
+* **Historical Crisis Stress Tests:** One-click presets for **2008 GFC**, **2020 COVID-19 Crash**, and **Jan 2025 AI & Power Selloff**
+* **Covariance-Aware Monte Carlo:** 1,000 correlated 60-day paths via Cholesky factorization with spectral PSD clipping
 
 ---
 
 ## 2. Key Architecture & Features
 
-### 2.1 Universal Ticker Support & Search (No Allowlist)
-- Users can enter any Yahoo Finance ticker directly (`AAPL`, `NVDA`, `005930.KS`, `RELIANCE.NS`, `VOD.L`).
-- Search companies by name via the verified `yfinance.Search` API, displaying candidate listings with exchange, instrument type, and trading currency without auto-selecting the first match.
-- Core scope focuses on listed equities and ETFs; indices (e.g., `^GSPC`) are explicitly rejected as purchasable holdings.
+### 2.1 Inline Company Search & Dual-Class Disambiguation (No Allowlist)
+- Search companies directly on the Home Page (**Add Stock Inline → Search Company or Ticker**) backed by `@st.cache_data(ttl=300)` so typing does not spam Yahoo Finance.
+- Results display clearly as `{Company Name} ({Share Class/Type}) — {TICKER} [{Exchange}, {Currency}]` and reset immediately when searching for a second stock.
+- **Dual-Class Awareness:** Known dual-class issuers (e.g., `GOOGL` Class A Voting vs. `GOOG` Class C Non-Voting, `BRK-A` vs. `BRK-B`, `NWSA`/`NWS`, `FOXA`/`FOX`, `UAA`/`UA`, `ZG`/`Z`, `LEN`/`LEN-B`, `BF-A`/`BF-B`, `HEI`/`HEI-A`) surface all active share classes side by side instead of silently collapsing to one symbol.
+- **Direct Ticker Bypass:** Enter exact tickers directly (e.g., `MSFT`, `TCS.NS`, `VOD.L`, `005930.KS`) without extra clicks.
+- **Duplicate & Overlap Safeguards:** Re-adding an existing ticker warns the user and offers **Update / Sum Shares** instead of duplicating rows; holding two share classes of the same issuer triggers a high-correlation covariance-conditioning note.
+- Indices (e.g., `^GSPC`) are explicitly rejected as purchasable holdings.
 
-### 2.2 Online-Only Market Data & Caching
-- **Zero Offline Fallbacks:** Operates entirely on live, in-memory data retrieved from Yahoo Finance.
-- **Failures Handled Honestly:** Network timeouts, rate limits, missing tickers, and holiday calendar gaps are surfaced with clear diagnostic messages and retry controls rather than silently loading stale CSVs.
-- **Streamlit Caching:** Public ticker history is cached with a 1-hour TTL (`@st.cache_data(ttl=3600)`) based strictly on ticker symbols, date window, and intervals. Private user quantities and portfolios are never globally cached. Fetch timestamps are prominently displayed.
+### 2.2 Online-Only Market Data, FX Alignment & Caching
+- **Zero Fake Fallbacks:** Operates on live, in-memory data retrieved from Yahoo Finance. Network timeouts, rate limits, missing tickers, and calendar gaps surface clear diagnostic messages with retry controls.
+- **Split Windows:** Covariance, VaR/CVaR, and Sharpe/Sortino use the full selected lookback window (`60d`, `126d`, `252d` default, or `504d`, or explicit crisis/custom dates), while liquidity metrics use strictly the **trailing 30 trading days** of volume (`adv_window = 30`).
+- **Multi-Currency Support:** Automatically detects quote currencies, normalizes London Stock Exchange pence (`GBp`/`GBX` → `GBP`), and aligns daily FX histories (timezone-safe) into the chosen reporting currency (`USD`, `EUR`, `GBP`, `INR`, `JPY`, `CAD`, `AUD`, `CHF`) with currency-matched risk-free rates (`USD`: 4.5%, `INR`: 6.5%, `EUR`: 3.0%, `GBP`: 4.5%).
+- **Streamlit Caching:** Public market data and FX series are cached with a 1-hour TTL (`@st.cache_data(ttl=3600)`); company search is cached with a 5-minute TTL (`@st.cache_data(ttl=300)`). Private user portfolios are never globally cached.
 
-### 2.3 International Listings & Base-Currency FX Support
-- Automatic quote currency detection.
-- Normalizes London Stock Exchange pence quote conventions (`GBp` / `GBX` converted to `GBP`).
-- Multi-currency portfolios convert historical prices into the chosen base reporting currency (e.g., `USD`, `EUR`, `GBP`, `INR`) using daily online FX rates before computing covariance, volatility, and risk contributions.
-- Share volume is preserved in its native trading units when computing Average Daily Volume (ADV).
+### 2.3 Zero-Lookahead Walk-Forward Backtester & Reproducible Experiments
+- `src/backtester.py` runs rolling monthly (`rebalance_every = 21`) walk-forward evaluations with strict causality: at rebalance index `t`, covariance uses `[t - lookback_days, t - 1]`, ADV uses `[t - adv_window, t - 1]`, weights apply strictly to day `t` returns (`shift(1)` invariant), and Almgren–Chriss slippage is deducted on rebalance turnover.
+- `experiments/run_paper_experiments.py` reproduces all tables and white-background 300-DPI PDF/PNG figures in `experiments/results/` and `experiments/figures/`.
 
-### 2.4 Apple Careers-Inspired Visual Design
-- Streamlit web interface crafted with an original, minimalist design philosophy: generous whitespace, refined typography, subtle borders, crisp metric cards, and zero dashboard clutter.
-- High-contrast Matplotlib visualizations:
-  - Capital Allocation vs. Risk Contribution bar charts.
-  - Pairwise Pearson correlation heatmap.
-  - Historical drawdown trajectories.
-  - Days-to-Exit vs. Slippage liquidity matrix.
-  - Covariance-aware Monte Carlo fan charts (5th, 25th, 50th, 75th, 95th percentiles).
-
-### 2.5 Clean Modular Architecture
-```
+### 2.4 Clean Modular Architecture
+```text
 Risk-Ghost-Stock-Analyzer/
-├── app.py                      # Main Streamlit web application entry point
-├── project.py                  # CLI diagnostic entry point
-├── requirements.txt            # Python dependencies for local & cloud runtime
-├── pytest.ini                  # Pytest configuration
-├── LICENSE                     # Full MIT License text
-├── README.md                   # Project documentation & usage guide
-├── .gitignore                  # Git tracking exclusion rules
-├── .env.example                # Sample environment configuration
+├── app.py                              # Main Streamlit web application (inline search, presets, solvers)
+├── project.py                          # CLI entry point (--start, --end, --preset, --cov)
+├── requirements.txt                    # Python dependencies (incl. scipy & scikit-learn)
+├── pytest.ini                          # Pytest configuration
+├── LICENSE                             # MIT License
+├── README.md                           # Project documentation & usage guide
 ├── .streamlit/
-│   └── config.toml             # Streamlit dark theme configuration
+│   └── config.toml                     # Streamlit dark theme & server configuration
 ├── data/
-│   └── portfolio.csv           # Default portfolio asset holdings
+│   └── portfolio.csv                   # Default sample portfolio holdings
 ├── docs/
-│   └── REPORT.md               # Detailed academic report & mathematical research paper
+│   └── REPORT.md                       # Full mathematical methodology & empirical results report
+├── experiments/
+│   ├── run_paper_experiments.py        # Reproducible walk-forward & crisis experiment runner
+│   ├── results/
+│   │   ├── walk_forward_summary.csv    # 2019-2026 out-of-sample walk-forward metrics
+│   │   ├── crisis_stress_summary.csv   # 2008 GFC, 2020 COVID, 2025 AI Selloff metrics
+│   │   └── tables_latex.tex            # Booktabs LaTeX tables
+│   └── figures/
+│       ├── equity_curves.pdf (.png)
+│       ├── drawdown_comparison.pdf (.png)
+│       └── pre_crash_concentration.pdf (.png)
 ├── src/
-│   ├── __init__.py             # Package initializer & public API
-│   ├── analytics.py            # Euler decomposition, liquidity, Monte Carlo engine
-│   ├── charts.py               # Apple-inspired Matplotlib dark visualizations
-│   ├── data_provider.py        # Online Yahoo Finance provider & FX converter
-│   └── portfolio_manager.py    # Multi-currency normalization & portfolio orchestrator
+│   ├── __init__.py                     # Package initializer & public API exports
+│   ├── analytics.py                    # Covariance, Euler, VaR/CVaR, Sharpe/Sortino, CCD, SLSQP RP, Health Score
+│   ├── backtester.py                   # Strict zero-lookahead rolling walk-forward backtester
+│   ├── charts.py                       # Dark-mode Matplotlib visualizations
+│   ├── data_provider.py                # yfinance provider, FX alignment, crisis presets, dual-class search
+│   └── portfolio_manager.py            # Multi-currency normalization & diagnostic orchestrator
 └── tests/
-    ├── __init__.py             # Test package initializer
-    ├── test_project.py         # Comprehensive unit tests (24 tests, offline fixtures)
-    └── test_smoke.py           # Optional live network smoke tests
+    ├── __init__.py
+    ├── test_project.py                 # 30 offline unit tests (math, CCD, ADV cap, zero-lookahead)
+    └── test_smoke.py                   # 3 optional live network smoke tests
 ```
 
 ---
 
 ## 3. Mathematical Methodology
 
+Every formula below matches the exact Python implementation in `src/analytics.py` and `src/data_provider.py`.
+
 ### 3.1 Euler Homogeneous Risk Decomposition
 
-Portfolio volatility $\sigma_p = \sqrt{\mathbf{w}^T \mathbf{\Sigma} \mathbf{w}}$ is mathematically homogeneous of degree 1.
-
-Euler's Theorem guarantees that the sum of component risk contributions equals total portfolio volatility:
+Portfolio volatility $\sigma_p = \sqrt{\mathbf{w}^T \mathbf{\Sigma} \mathbf{w}}$ is homogeneous of degree 1:
 
 $$
-\text{MRC}_i = \frac{(\mathbf{\Sigma} \mathbf{w})_i}{\sigma_p}
+\text{MRC}_i = \frac{(\mathbf{\Sigma} \mathbf{w})_i}{\sigma_p}, \qquad
+\text{CRC}_i = w_i \cdot \text{MRC}_i, \qquad
+\sum_{i=1}^n \text{CRC}_i = \sigma_p
 $$
 
 $$
-\text{CRC}_i = w_i \cdot \text{MRC}_i = \frac{w_i (\mathbf{\Sigma} \mathbf{w})_i}{\sigma_p}, \quad \sum_{i=1}^n \text{CRC}_i = \sigma_p
+\text{RC}_{\%, i} = \frac{\text{CRC}_i}{\sigma_p} \times 100\% = \frac{w_i (\mathbf{\Sigma} \mathbf{w})_i}{\mathbf{w}^T \mathbf{\Sigma} \mathbf{w}} \times 100\%, \qquad
+\sum_{i=1}^n \text{RC}_{\%, i} = 100\%
 $$
 
-Percentage risk contribution $\text{RC}_i$ (scaled to sum to 100):
+### 3.2 Covariance Estimators (`estimate_covariance`)
+- **Ledoit–Wolf Shrinkage (default):** `sklearn.covariance.LedoitWolf().fit(returns).covariance_`
+- **Sample Covariance:** `returns_df.cov().values` (`ddof=1`)
+- **EWMA (`lam = 0.94`):** Finite-sample normalized RiskMetrics exponential weighting
+
+### 3.3 Almgren–Chriss Square-Root Liquidity Model (`adv_window = 30`)
+
+Preserves actual fractional trading days by default (`floor_to_one_day=False`):
 
 $$
-\text{RC}_i = \frac{\text{CRC}_i}{\sigma_p} \times 100 = \frac{w_i (\mathbf{\Sigma} \mathbf{w})_i}{\mathbf{w}^T \mathbf{\Sigma} \mathbf{w}} \times 100, \quad \sum_{i=1}^n \text{RC}_i = 100
+\text{Days to Exit}_i = \frac{\text{Shares}_i}{0.20 \times \text{ADV}_{30, i}}, \qquad
+\text{Expected Slippage \%}_i = 0.05 + 0.5 \times \sigma_{\%, i} \times \sqrt{\frac{\text{Shares}_i}{\text{ADV}_{30, i}}}
 $$
 
-### 3.2 Almgren-Chriss Square-Root Liquidity Model
+*Note: Slippage is an illustrative heuristic (5 bps retail spread baseline + square-root impact), not a guaranteed broker execution quote.*
+
+### 3.4 Risk Parity Solvers
+
+1. **1-Step Damped Heuristic (`rebalance_heuristic_1step`):** Uses $\text{clip}(\sqrt{\text{Target RC} / \text{RC}_i}, 0.5, 2.0)$ (neutral $1.0\times$ for $\text{RC}_i \le 0$, capped $1.5\times$ for $0 < \text{RC}_i < 1\%$), projected onto $[w_{\min}, w_{\max}]$.
+2. **Exact Unconstrained Risk Parity (`solve_risk_parity_ccd`):** Spinu (2013) Cyclical Coordinate Descent solving $\min_{x > 0} \frac{1}{2} x^T \Sigma x - \sum_i b_i \ln(x_i)$ with exact updates (no clamping on $x_i$):
 
 $$
-\text{Days to Exit} = \frac{\text{Shares}}{0.20 \times \text{ADV}}
+c_i = (\mathbf{\Sigma} x)_i - \Sigma_{ii} x_i, \qquad
+x_i \leftarrow \frac{-c_i + \sqrt{c_i^2 + 4 \Sigma_{ii} b_i}}{2 \Sigma_{ii}}, \qquad
+w = \frac{x}{\sum_j x_j}
 $$
 
-Expected execution slippage percentage:
+3. **Liquidity-Constrained Risk Parity (`solve_liquidity_constrained_risk_parity`):** SLSQP minimizing $\sum_i (\text{RC}_{\%, i}(w) - 100 b_i)^2$ subject to $\sum_i w_i = 1$ and $0 \le w_i \le u_i$, where:
 
 $$
-\text{Expected Slippage} = 0.05 + 0.5 \times \sigma_{\text{daily}} \times \sqrt{\frac{\text{Shares}}{\text{ADV}}}
+u_i = \min\!\left(w_{\max},\; \frac{0.20 \cdot \text{ADV}_{30, i} \cdot d_{\max} \cdot P_i}{V}\right)
 $$
 
-*Note: Slippage is an illustrative percentage estimate (incorporating a 0.05% retail spread baseline plus volatility-scaled square-root impact), not a guaranteed broker execution quote. Preserves actual fractional trading days (e.g. `< 0.01 d`).*
-
-### 3.3 Illustrative Bounded Risk-Balancing Adjustment
-
-* Assets acting as hedges ($\text{RC}_i \le 0$) maintain neutral scaling ($1.0\times$).
-* Modest risk contributors ($0 < \text{RC}_i < 1$) are capped at $1.5\times$.
-* High risk contributors are dampened using a square-root scaling ratio:
-
-$$
-\text{multiplier}_i = \text{clip}\left(\sqrt{\frac{\text{Target RC}}{\text{RC}_i}}, 0.5, 2.0\right)
-$$
-
-* Position constraints are iteratively projected onto $[w_{\min}=0.01, w_{\max}=0.30]$ ensuring $\sum_{i=1}^n w_i = 1.0$.
-* Recalculates and displays resulting post-tilt portfolio volatility and risk contributions.
-
-*Note: This is an illustrative heuristic adjustment toward risk parity, not an exact non-linear optimizer.*
-
-### 3.4 Maximum Drawdown
-
-$$
-\text{MDD} = \min_{t} \left( \frac{P_t - \max_{0 \le \tau \le t} P_\tau}{\max_{0 \le \tau \le t} P_\tau} \right) \times 100
-$$
-
-### 3.5 Covariance-Aware Monte Carlo Simulation
-
-$$
-R_{\text{sim}} = \mu + Z L^T, \quad \mathbf{\Sigma}_{\text{PSD}} = V \Lambda_{\text{PSD}} V^T = L L^T, \quad Z \sim \mathcal{N}(0, I)
-$$
-
-To guarantee a positive semi-definite covariance matrix, spectral clipping is applied to eigenvalues:
-
-$$
-\Lambda_{\text{PSD}} = \text{diag}\left(\max(\lambda_i, 10^{-8})\right)
-$$
-
-This ensures robust Cholesky factorization $L = \text{chol}(\mathbf{\Sigma}_{\text{PSD}})$ across all asset combinations over 60 trading days without singular matrix errors.
+### 3.5 Tail Risk, Ratios & Monte Carlo
+- **Historical VaR / CVaR (95%, 1-day):** Non-negative loss percentages; CVaR averages tail returns at or below the 5th-percentile cutoff ($\text{CVaR}_{95} \ge \text{VaR}_{95} \ge 0$). Parametric Normal VaR is computed alongside.
+- **Annualized Ratios (252 trading days):** Currency-matched Sharpe, Sortino (downside deviation vs. daily $r_f$), and Calmar ratios.
+- **Monte Carlo Simulation:** 1,000 correlated 60-day paths via Cholesky factorization $L = \text{chol}(\mathbf{\Sigma}_{\text{PSD}})$ with spectral clipping $\max(\lambda_i, 10^{-8})$ for robustness.
 
 ---
 
-## 4. How to Run Locally
+## 4. Empirical Highlights (`2019-01-01` to `2026-06-29`, Net of Slippage)
 
-### 4.1 Prerequisites & Installation
+Generated deterministically by `python experiments/run_paper_experiments.py` on a 12-asset universe (`AAPL`, `MSFT`, `NVDA`, `TSLA`, `JPM`, `JNJ`, `XOM`, `IWM`, `IJR`, `TLT`, `GLD`, `XLU`; 1,882 out-of-sample trading days, 89 monthly rebalances):
+
+| Strategy | Ann. Return (%) | Ann. Vol (%) | Sharpe | Sortino | Max DD (%) | CVaR₉₅ (%) | Avg. Turnover (%) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Equal Weight (1/N) | 25.57 | 18.61 | 1.074 | 1.533 | -31.61 | 2.72 | 2.67 |
+| 1-Step Heuristic | 17.04 | 12.70 | 0.947 | 1.337 | -22.71 | 1.86 | 2.83 |
+| Exact CCD RP (Sample) | 15.31 | 11.45 | 0.910 | 1.282 | -19.78 | 1.69 | 2.85 |
+| **Liq.-Constrained RP (LW)** | **16.36** | **11.84** | **0.960** | **1.354** | **-20.36** | **1.75** | **2.79** |
+
+Full crisis stress-test tables (`2008_gfc`, `2020_covid`, `2025_ai_selloff`), LaTeX exports, and figures are documented in [docs/REPORT.md](docs/REPORT.md) and stored in `experiments/`.
+
+---
+
+## 5. How to Run Locally
+
+### 5.1 Installation
 Ensure Python 3.10+ is installed:
 ```bash
 pip install -r requirements.txt
 ```
 
-### 4.2 Interactive Streamlit Web Application
-Launch the Apple-inspired web platform:
+### 5.2 Streamlit Web Application
 ```bash
 streamlit run app.py
 ```
 
-### 4.3 Command-Line Interface (CLI)
-Analyze the default portfolio (`data/portfolio.csv`):
+### 5.3 Command-Line Interface (CLI)
 ```bash
+# Default portfolio (data/portfolio.csv, USD, 252d lookback, Ledoit-Wolf)
 python project.py
-```
-Or specify a custom CSV file and base reporting currency:
-```bash
+
+# Backward-compatible positional args
 python project.py data/portfolio.csv EUR
+
+# Optional flags: crisis presets, custom dates, covariance method
+python project.py --preset 2008_gfc
+python project.py data/portfolio.csv USD --start 2020-01-01 --end 2020-06-30 --cov ewma
+python project.py data/portfolio.csv USD --cov sample
 ```
 
-### 4.4 Automated Testing
-Run the offline automated test suite (24 tests, synthetic NumPy/Pandas fixtures, 0 network dependencies):
+### 5.4 Reproducible Paper Experiments
+```bash
+python experiments/run_paper_experiments.py
+```
+
+### 5.5 Automated Testing & Static Checks
+Run the offline test suite (30 unit tests, 0 network dependencies):
 ```bash
 pytest -v
 ```
 
-To run the optional live internet smoke test against Yahoo Finance:
+Optional live Yahoo Finance smoke tests:
 ```bash
 # PowerShell
 $env:RUN_ONLINE_SMOKE="1"; pytest tests/test_smoke.py -v
@@ -197,49 +214,43 @@ $env:RUN_ONLINE_SMOKE="1"; pytest tests/test_smoke.py -v
 RUN_ONLINE_SMOKE=1 pytest tests/test_smoke.py -v
 ```
 
-### 4.5 How to Use the Application
+---
 
-> **🚀 The app is live at:** [https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
+## 6. How to Use the Application
 
-#### Step 1 — Build Your Portfolio
-- Open the app and go to the **Portfolio Diagnostic** tab.
-- In the sidebar, enter each stock ticker (e.g. `AAPL`, `RELIANCE.NS`, `TSLA`), share quantity, and purchase currency.
-- Click **Add Holding** to add it to your portfolio, or use the **preset buttons** (Tech Giants, Global Mixed FX) to load a sample portfolio instantly.
+> **Live App:** [https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
 
-#### Step 2 — Run the Analysis
-- Once your holdings are added, click **Analyse Portfolio**.
-- The app fetches live price and volume data from Yahoo Finance and computes all risk metrics in real time.
+#### Step 1 — Build Your Portfolio Directly on the Home Page
+- Use the inline **data editor** to edit tickers/shares directly, **or** search by company name or exact ticker in **Add Stock Inline → Search Company or Ticker**.
+- Pick the exact listing from **Select Exact Match** (showing share class, exchange, and currency — e.g., `GOOGL` Class A Voting vs. `GOOG` Class C Non-Voting), enter **Shares**, and click **Add Stock** (or **Update / Sum Shares** if already held).
+- Alternatively, open **Import Portfolio from CSV** or click a **one-click preset** (`2008 GFC`, `2020 COVID-19`, `Jan 2025 AI Selloff`, `Tech Giants (US)`, `Global Mixed FX`).
 
-#### Step 3 — Interpret the Risk Dashboard
-- **Capital vs Risk Bar Chart** — Compare your capital weight (%) against your true risk contribution (%). A stock dominating risk far beyond its capital weight is a hidden concentration risk.
-- **Risk Contribution Breakdown** — See each holding's Marginal Risk Contribution (MRC) and Component Risk Contribution (CRC) derived from Euler's theorem.
-- **Liquidity Matrix** — View estimated days-to-exit and expected slippage for each position relative to Average Daily Volume (ADV).
-- **Correlation Heatmap** — Identify which assets move together and amplify portfolio-level risk.
-- **Drawdown History** — Visualise peak-to-trough drawdowns across your portfolio over the last 60 trading days.
+#### Step 2 — Choose Analysis Parameters
+- Select **Base Currency** (`USD`, `EUR`, `GBP`, `INR`, `JPY`, `CAD`, `AUD`, `CHF`), **Lookback Window** (`60d`, `126d`, `252d`, `504d`), and **Covariance Method** (`Ledoit-Wolf`, `Sample`, `EWMA`).
+- Liquidity ADV automatically uses the trailing 30 trading days.
 
-#### Step 4 — Monte Carlo Simulation
-- Navigate to the **Monte Carlo** section to simulate 1 000 portfolio value paths over a 60-day horizon.
-- Inspect the fan-chart for best/worst/median outcomes and read the VaR (Value-at-Risk) summary below the chart.
+#### Step 3 — Review Health Score, Tail Risk & Concentration
+- Inspect the **0–100 Composite Health Score** and its 4 sub-score bars (`Concentration`, `Liquidity`, `Tail Risk`, `Efficiency`).
+- Check **Total Valuation**, **Annualized Volatility**, **Top 2 Risk Concentration**, **Liquidity Profile**, **95% Historical VaR / CVaR**, and currency-matched **Sharpe / Sortino Ratios**.
 
-#### Step 5 — Rebalance Suggestions
-- View the **Equal-Risk Rebalancing** table to see suggested target weights that equalise each holding's risk contribution.
-- Compare current vs target allocation and estimated trade sizes.
+#### Step 4 — Compare Risk Attribution, Drawdowns & Solvers
+- Analyze the **Capital Weight % vs. True Risk Contribution %** bar chart, **Correlation Matrix**, **Historical Drawdown** trajectories, and **Liquidity Matrix**.
+- Review the side-by-side **Risk Parity Solver Comparison** table (`Current Wt %` vs. `1-Step Heuristic %` vs. `Exact CCD %` vs. `Liquidity-Constrained RP %`).
+- Download the full diagnostic table as CSV.
 
-#### Step 6 — Discover Companies
-- Switch to the **Company Discovery** tab and search any company name or ticker to pull key fundamentals (sector, market cap, P/E, 52-week range) directly from Yahoo Finance.
-
-#### Step 7 — Methodology & Disclosures
-- Visit the **Methodology & Disclosures** tab for a full explanation of the mathematical models, data sources, regulatory disclaimers, and academic references used in the app.
+#### Step 5 — Explore Monte Carlo, Discovery & Methodology
+- Inspect the **60-day Covariance-Aware Monte Carlo** fan chart and 5th / 50th / 95th percentile bounds.
+- Use **Company Discovery** for expanded multi-listing searches and **Methodology & Disclosures** for complete formulas and provider notices.
 
 ---
 
-## 5. Regulatory & Provider Disclosures
+## 7. Regulatory & Provider Disclosures
 - **Data Source:** Market data is fetched online via `yfinance`.
 - **Unofficial Status:** `yfinance` is an unofficial community library and is neither affiliated with nor endorsed by Yahoo Inc.
-- **Redistribution Terms:** Open-source licensing of this software does not grant unrestricted redistribution rights to underlying financial data. Quotes are intended solely for personal research, educational diagnostic analysis, and computer science study.
+- **Redistribution Terms:** Open-source licensing of this software does not grant unrestricted redistribution rights to underlying financial data. Quotes and heuristic indicators are intended solely for personal research, educational diagnostic analysis, and quantitative finance study.
 
 ---
 
-## 6. License
+## 8. License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
