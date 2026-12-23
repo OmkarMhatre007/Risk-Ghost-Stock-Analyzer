@@ -8,6 +8,7 @@ Handles connection failures, rate limits, currency identification, and quote sub
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import re
 import time
 import warnings
 from typing import Any, Dict, List, Optional, Tuple, TypedDict
@@ -72,12 +73,67 @@ class InstrumentMetadata:
         return self.currency.upper()
 
 
+# Factual dual-class share registry for clear disambiguation and correlation warnings.
+# (Not an allowlist or restriction — all valid Yahoo Finance tickers remain searchable.)
+DUAL_CLASS_GROUPS: Dict[str, Dict[str, str]] = {
+    "GOOGL": {"group": "ALPHABET", "label": "Alphabet Inc.", "share_class": "Class A Voting", "exchange": "NMS", "currency": "USD"},
+    "GOOG": {"group": "ALPHABET", "label": "Alphabet Inc.", "share_class": "Class C Non-Voting", "exchange": "NMS", "currency": "USD"},
+    "BRK-A": {"group": "BERKSHIRE", "label": "Berkshire Hathaway Inc.", "share_class": "Class A", "exchange": "NYQ", "currency": "USD"},
+    "BRK-B": {"group": "BERKSHIRE", "label": "Berkshire Hathaway Inc.", "share_class": "Class B", "exchange": "NYQ", "currency": "USD"},
+    "NWSA": {"group": "NEWS_CORP", "label": "News Corp", "share_class": "Class A Voting", "exchange": "NMS", "currency": "USD"},
+    "NWS": {"group": "NEWS_CORP", "label": "News Corp", "share_class": "Class B", "exchange": "NMS", "currency": "USD"},
+    "FOXA": {"group": "FOX", "label": "Fox Corporation", "share_class": "Class A Voting", "exchange": "NMS", "currency": "USD"},
+    "FOX": {"group": "FOX", "label": "Fox Corporation", "share_class": "Class B", "exchange": "NMS", "currency": "USD"},
+    "UAA": {"group": "UNDER_ARMOUR", "label": "Under Armour Inc.", "share_class": "Class A Voting", "exchange": "NYQ", "currency": "USD"},
+    "UA": {"group": "UNDER_ARMOUR", "label": "Under Armour Inc.", "share_class": "Class C Non-Voting", "exchange": "NYQ", "currency": "USD"},
+    "ZG": {"group": "ZILLOW", "label": "Zillow Group", "share_class": "Class A Voting", "exchange": "NMS", "currency": "USD"},
+    "Z": {"group": "ZILLOW", "label": "Zillow Group", "share_class": "Class C Non-Voting", "exchange": "NMS", "currency": "USD"},
+    "LEN": {"group": "LENNAR", "label": "Lennar Corporation", "share_class": "Class A", "exchange": "NYQ", "currency": "USD"},
+    "LEN-B": {"group": "LENNAR", "label": "Lennar Corporation", "share_class": "Class B", "exchange": "NYQ", "currency": "USD"},
+    "BF-A": {"group": "BROWN_FORMAN", "label": "Brown-Forman Corp.", "share_class": "Class A Voting", "exchange": "NYQ", "currency": "USD"},
+    "BF-B": {"group": "BROWN_FORMAN", "label": "Brown-Forman Corp.", "share_class": "Class B Non-Voting", "exchange": "NYQ", "currency": "USD"},
+    "HEI": {"group": "HEICO", "label": "HEICO Corporation", "share_class": "Common", "exchange": "NYQ", "currency": "USD"},
+    "HEI-A": {"group": "HEICO", "label": "HEICO Corporation", "share_class": "Class A", "exchange": "NYQ", "currency": "USD"},
+}
+
+_EXACT_TICKER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]{0,14}$")
+
+
+def is_likely_exact_ticker(query: str) -> bool:
+    """Returns True when the input resembles a direct ticker symbol (e.g. GOOGL, TCS.NS, BRK-B)."""
+    q = query.strip()
+    return bool(q) and (" " not in q) and bool(_EXACT_TICKER_RE.match(q))
+
+
+def find_dual_class_siblings_in_portfolio(ticker: str, existing_tickers: List[str]) -> List[str]:
+    """
+    Returns any sibling share-class tickers of the same issuer already held in `existing_tickers`
+    (e.g., adding 'GOOG' when 'GOOGL' is present returns ['GOOGL']).
+    """
+    clean_t = ticker.strip().upper()
+    info = DUAL_CLASS_GROUPS.get(clean_t)
+    if not info:
+        return []
+    group = info["group"]
+    siblings: List[str] = []
+    for sym in existing_tickers:
+        s_clean = sym.strip().upper()
+        if s_clean == clean_t:
+            continue
+        s_info = DUAL_CLASS_GROUPS.get(s_clean)
+        if s_info and s_info["group"] == group and s_clean not in siblings:
+            siblings.append(s_clean)
+    return siblings
+
+
 def search_company(query: str, max_results: int = 8) -> List[Dict[str, Any]]:
     """
     Search for companies or tickers using yfinance.Search.
-    Returns a list of candidate dictionaries with symbol, name, exchange, type, and currency.
-    Does not automatically select the first match.
-    Filters out unsupported instruments like cryptos or indices for portfolio equity holding.
+    Returns a list of candidate dictionaries with symbol, name, exchange, quote_type,
+    currency, is_supported, share_class, and issuer_group.
+    Does not automatically collapse dual-class issuers to a single symbol — when one
+    share class of a known dual-class issuer appears (e.g. GOOGL), its active sibling
+    class (e.g. GOOG) is also surfaced for explicit user choice.
     """
     clean_query = query.strip()
     if not clean_query:
@@ -93,27 +149,81 @@ def search_company(query: str, max_results: int = 8) -> List[Dict[str, Any]]:
         raise MarketDataError(f"Search request failed for '{clean_query}': {e}") from e
 
     results: List[Dict[str, Any]] = []
+    seen_symbols: set[str] = set()
     supported_types = {"EQUITY", "ETF", "MUTUALFUND"}
 
     for q in raw_quotes:
         symbol = q.get("symbol", "").strip()
         if not symbol:
             continue
+        sym_upper = symbol.upper()
+        if sym_upper in seen_symbols:
+            continue
+        seen_symbols.add(sym_upper)
+
         quote_type = q.get("quoteType", "").upper()
-        # Allow user to see results, but note the quote type
         name = q.get("shortname") or q.get("longname") or symbol
         exchange = q.get("exchange", "")
-        # Search API may or may not return currency directly; record if present
         currency = q.get("currency", "")
+        dc_info = DUAL_CLASS_GROUPS.get(sym_upper)
 
         results.append({
             "symbol": symbol,
-            "name": name,
-            "exchange": exchange,
+            "name": dc_info["label"] if dc_info and name == symbol else name,
+            "exchange": exchange or (dc_info["exchange"] if dc_info else ""),
             "quote_type": quote_type,
-            "currency": currency,
+            "currency": currency or (dc_info["currency"] if dc_info else ""),
             "is_supported": quote_type in supported_types,
+            "share_class": dc_info["share_class"] if dc_info else "",
+            "issuer_group": dc_info["group"] if dc_info else "",
         })
+
+    # Ensure dual-class siblings (e.g. GOOGL <-> GOOG, BRK-A <-> BRK-B) are both surfaced
+    matched_groups: List[str] = []
+    for r in results:
+        grp = r.get("issuer_group", "")
+        if grp and grp not in matched_groups:
+            matched_groups.append(grp)
+    # Also detect direct company-name queries such as "google", "alphabet", "berkshire"
+    q_lower = clean_query.lower()
+    if any(k in q_lower for k in ("google", "alphabet")):
+        if "ALPHABET" not in matched_groups:
+            matched_groups.append("ALPHABET")
+    elif "berkshire" in q_lower and "BERKSHIRE" not in matched_groups:
+        matched_groups.append("BERKSHIRE")
+
+    if matched_groups:
+        sibling_entries: List[Dict[str, Any]] = []
+        for grp in matched_groups:
+            for sib_sym, sib_info in DUAL_CLASS_GROUPS.items():
+                if sib_info["group"] == grp and sib_sym not in seen_symbols:
+                    seen_symbols.add(sib_sym)
+                    sibling_entries.append({
+                        "symbol": sib_sym,
+                        "name": sib_info["label"],
+                        "exchange": sib_info["exchange"],
+                        "quote_type": "EQUITY",
+                        "currency": sib_info["currency"],
+                        "is_supported": True,
+                        "share_class": sib_info["share_class"],
+                        "issuer_group": grp,
+                    })
+        # Insert siblings right after their matching issuer entry so classes sit adjacent
+        if sibling_entries:
+            merged: List[Dict[str, Any]] = []
+            added_sibs: set[str] = set()
+            for r in results:
+                merged.append(r)
+                r_grp = r.get("issuer_group", "")
+                if r_grp:
+                    for se in sibling_entries:
+                        if se["issuer_group"] == r_grp and se["symbol"] not in added_sibs:
+                            merged.append(se)
+                            added_sibs.add(se["symbol"])
+            for se in sibling_entries:
+                if se["symbol"] not in added_sibs:
+                    merged.insert(0, se)
+            results = merged
 
     return results
 

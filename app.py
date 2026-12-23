@@ -34,6 +34,7 @@ import matplotlib.pyplot as plt
 
 from pathlib import Path
 import sys
+from typing import Any
 
 # Ensure repository root is in sys.path for Streamlit Cloud deployment
 ROOT_DIR = Path(__file__).resolve().parent
@@ -85,6 +86,8 @@ from src.data_provider import (
     calculate_trailing_adv,
     fetch_fx_history,
     fetch_historical_prices_and_volumes,
+    find_dual_class_siblings_in_portfolio,
+    is_likely_exact_ticker,
     search_company,
 )
 from src.portfolio_manager import (
@@ -660,6 +663,29 @@ def fetch_cached_fx_history(
     )
 
 
+@st.cache_data(ttl=300, max_entries=100, show_spinner=False)
+def search_cached_companies(query: str, max_results: int = 10) -> list[dict[str, Any]]:
+    """Cached Yahoo Finance company/ticker search (5-minute TTL) to avoid API spamming."""
+    return search_company(query, max_results=max_results)
+
+
+def _format_search_option(item: dict[str, Any]) -> str:
+    """Formats a search candidate with name, share class/type, ticker, exchange, and currency."""
+    symbol = str(item.get("symbol", "")).upper()
+    if item.get("is_direct_bypass"):
+        return f"Direct ticker — {symbol}"
+    name = str(item.get("name") or symbol)
+    share_class = str(item.get("share_class") or "").strip()
+    quote_type = str(item.get("quote_type") or "").strip()
+    qualifier = share_class or quote_type
+    exchange = str(item.get("exchange") or "").strip()
+    currency = str(item.get("currency") or "").strip()
+    bracket_parts = [p for p in (exchange, currency) if p]
+    bracket = f" [{', '.join(bracket_parts)}]" if bracket_parts else ""
+    qual_part = f" ({qualifier})" if qualifier else ""
+    return f"{name}{qual_part} — {symbol}{bracket}"
+
+
 def _sanitize_holdings_df(df: pd.DataFrame) -> list[tuple[str, float]]:
     """
     Cleans edited holdings rows:
@@ -732,6 +758,12 @@ if "custom_start_date" not in st.session_state:
 
 if "custom_end_date" not in st.session_state:
     st.session_state.custom_end_date = None
+
+if "search_input_version" not in st.session_state:
+    st.session_state.search_input_version = 0
+
+if "add_stock_feedback" not in st.session_state:
+    st.session_state.add_stock_feedback = None
 
 
 # -----------------------------------------------------------------------------
@@ -916,18 +948,119 @@ if selected_view == "Portfolio Diagnostic":
         )
 
     with col_builder_right:
-        with st.form("inline_add_stock_form", clear_on_submit=True):
-            st.markdown("##### Add Stock Inline")
-            new_ticker = st.text_input("Ticker", placeholder="e.g. JPM, RELIANCE.NS, TLT")
-            new_shares = st.number_input("Shares", min_value=0.01, value=50.0, step=10.0)
-            add_submitted = st.form_submit_button("Add Stock", use_container_width=True)
-            if add_submitted and new_ticker.strip():
-                # Preserve current edits from data editor and merge duplicates cleanly
-                synced_pairs = _sanitize_holdings_df(edited_df)
-                st.session_state.holdings_list = [{"ticker": t_k, "shares": q_k} for t_k, q_k in synced_pairs]
-                _merge_holding_into_state(new_ticker, float(new_shares))
-                st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
-                st.rerun()
+        st.markdown("##### Add Stock Inline")
+        if st.session_state.get("add_stock_feedback"):
+            st.success(st.session_state["add_stock_feedback"])
+            st.session_state["add_stock_feedback"] = None
+
+        search_input_key = f"inline_search_input_{st.session_state.get('search_input_version', 0)}"
+        search_text = st.text_input(
+            "Search Company or Ticker",
+            placeholder="e.g. Google, Alphabet, Apple, TCS.NS, BRK-B",
+            key=search_input_key,
+            help="Type a company name to search Yahoo Finance (auto-fills ticker & shows share classes), or enter an exact ticker symbol directly.",
+        )
+
+        # Snapshot current table holdings for duplicate / dual-class checks
+        current_holdings_map = dict(_sanitize_holdings_df(edited_df))
+        selected_candidate_symbol = ""
+        search_candidates: list[dict[str, Any]] = []
+        search_err_msg: str | None = None
+
+        clean_search = search_text.strip()
+        if clean_search:
+            exact_like = is_likely_exact_ticker(clean_search)
+            try:
+                raw_candidates = search_cached_companies(clean_search, max_results=10)
+                search_candidates = [c for c in raw_candidates if c.get("is_supported", True)]
+            except MarketDataError as err:
+                search_err_msg = str(err)
+                search_candidates = []
+
+            if exact_like:
+                upper_q = clean_search.upper()
+                exact_idx = next(
+                    (idx for idx, c in enumerate(search_candidates) if str(c.get("symbol", "")).upper() == upper_q),
+                    None,
+                )
+                # Distinguish explicit ticker inputs (e.g. "MSFT", "TCS.NS", "BRK-B") from plain company names (e.g. "Google")
+                looks_explicit_ticker = (
+                    clean_search.isupper()
+                    or any(ch in clean_search for ch in ".-")
+                    or any(ch.isdigit() for ch in clean_search)
+                )
+                if exact_idx is not None:
+                    # Promote exact ticker match to the top without hiding dual-class siblings
+                    matched = search_candidates.pop(exact_idx)
+                    search_candidates.insert(0, matched)
+                elif looks_explicit_ticker or not search_candidates:
+                    search_candidates.insert(
+                        0,
+                        {
+                            "symbol": upper_q,
+                            "name": upper_q,
+                            "exchange": "",
+                            "quote_type": "",
+                            "currency": "",
+                            "is_supported": True,
+                            "share_class": "",
+                            "is_direct_bypass": True,
+                        },
+                    )
+
+            if search_err_msg and not search_candidates:
+                st.caption(f"Search unavailable: {search_err_msg}")
+            elif search_candidates:
+                option_labels = [_format_search_option(c) for c in search_candidates]
+                selected_idx = st.selectbox(
+                    "Select Exact Match",
+                    options=list(range(len(search_candidates))),
+                    format_func=lambda i: option_labels[i],
+                    key=f"inline_search_select_{st.session_state.get('search_input_version', 0)}",
+                    help="Compare exchange, currency, and share class (e.g. GOOGL Class A Voting vs GOOG Class C Non-Voting).",
+                )
+                selected_candidate_symbol = str(search_candidates[selected_idx]["symbol"]).upper()
+            else:
+                st.caption("No matching stocks/ETFs found. Try a broader name or exact Yahoo Finance ticker.")
+
+        # Subtle duplicate / dual-class correlation warning before adding
+        add_btn_label = "Add Stock"
+        if selected_candidate_symbol:
+            if selected_candidate_symbol in current_holdings_map:
+                existing_qty = current_holdings_map[selected_candidate_symbol]
+                st.warning(
+                    f"`{selected_candidate_symbol}` is already in your portfolio ({existing_qty:,.2f} shares). "
+                    "Adding will update/sum shares instead of duplicating."
+                )
+                add_btn_label = "Update / Sum Shares"
+            else:
+                siblings = find_dual_class_siblings_in_portfolio(
+                    selected_candidate_symbol,
+                    list(current_holdings_map.keys()),
+                )
+                if siblings:
+                    st.warning(
+                        f"Dual-class note: `{', '.join(siblings)}` is already in your portfolio (same issuer as "
+                        f"`{selected_candidate_symbol}`). They are nearly 100% correlated and can distort covariance conditioning."
+                    )
+
+        new_shares = st.number_input("Shares", min_value=0.01, value=50.0, step=10.0, key="inline_add_shares")
+        add_clicked = st.button(
+            add_btn_label,
+            key="inline_add_stock_btn",
+            disabled=not bool(selected_candidate_symbol),
+            use_container_width=True,
+        )
+        if add_clicked and selected_candidate_symbol:
+            synced_pairs = _sanitize_holdings_df(edited_df)
+            st.session_state.holdings_list = [{"ticker": t_k, "shares": q_k} for t_k, q_k in synced_pairs]
+            was_existing = selected_candidate_symbol in dict(synced_pairs)
+            _merge_holding_into_state(selected_candidate_symbol, float(new_shares))
+            st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+            st.session_state["search_input_version"] = st.session_state.get("search_input_version", 0) + 1
+            action_word = "Updated" if was_existing else "Added"
+            st.session_state["add_stock_feedback"] = f"{action_word} {selected_candidate_symbol} ({float(new_shares):,.2f} shares)."
+            st.rerun()
 
         with st.expander("Import Portfolio from CSV", expanded=False):
             uploaded_file = st.file_uploader(
@@ -962,6 +1095,20 @@ if selected_view == "Portfolio Diagnostic":
 
     # Ingest clean holdings (skips blank/NaN rows and merges duplicate tickers)
     clean_holdings = _sanitize_holdings_df(edited_df)
+
+    # Warn if two share classes of the same issuer are held together
+    held_tickers = [h[0] for h in clean_holdings]
+    dual_class_pairs_shown: set[tuple[str, str]] = set()
+    for t_held in held_tickers:
+        for sib in find_dual_class_siblings_in_portfolio(t_held, held_tickers):
+            pair = (min(t_held, sib), max(t_held, sib))
+            dual_class_pairs_shown.add(pair)
+    if dual_class_pairs_shown:
+        pair_text = ", ".join(f"`{a}` & `{b}`" for a, b in sorted(dual_class_pairs_shown))
+        st.caption(
+            f"⚠️ Dual-class share overlap detected ({pair_text}): holdings from the same issuer are nearly "
+            "100% correlated and can distort covariance matrix conditioning."
+        )
 
     st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
