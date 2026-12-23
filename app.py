@@ -1021,11 +1021,18 @@ if selected_view == "Portfolio Diagnostic":
                 st.caption(f"Search unavailable: {search_err_msg}")
             elif search_candidates:
                 option_labels = [_format_search_option(c) for c in search_candidates]
+                # Key the selectbox on the active query so changing the search immediately
+                # updates the displayed match to index 0 instead of keeping stale widget state.
+                select_key = (
+                    f"inline_search_select_{st.session_state.get('search_input_version', 0)}"
+                    f"_{clean_search.lower()}"
+                )
                 selected_idx = st.selectbox(
                     "Select Exact Match",
                     options=list(range(len(search_candidates))),
+                    index=0,
                     format_func=lambda i: option_labels[i],
-                    key=f"inline_search_select_{st.session_state.get('search_input_version', 0)}",
+                    key=select_key,
                     help="Compare exchange, currency, and share class (e.g. GOOGL Class A Voting vs GOOG Class C Non-Voting).",
                 )
                 selected_candidate_symbol = str(search_candidates[selected_idx]["symbol"]).upper()
