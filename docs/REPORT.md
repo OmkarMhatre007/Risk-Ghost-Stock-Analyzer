@@ -93,30 +93,63 @@ Three allocation algorithms are implemented and compared side by side:
 
 1. **1-Step Damped Heuristic Baseline (`rebalance_heuristic_1step`, alias of `rebalance_to_equal_risk`):**
    With target risk share $RC^* = 100 / n$, each holding receives a bounded multiplier $m_i$ that never inverts non-positive risk contributions:
-   $$m_i = \begin{cases} 1.0, & RC_i \le 0 \\ 1.5, & 0 < RC_i < 1.0 \\ \operatorname{clip}\!\left(\sqrt{\frac{RC^*}{RC_i}},\; 0.5,\; 2.0\right), & RC_i \ge 1.0 \end{cases}$$
-   Raw weights $w_i^{\text{raw}} = w_i m_i / \sum_j w_j m_j$ are iteratively projected onto $[\text{eff\_min}, \text{eff\_max}]$ summing to 1.0, where $\text{eff\_max} = \max(w_{\max}, 1.05/n)$ and $\text{eff\_min} = \min(w_{\min}, 0.95/n)$.
+
+$$
+m_i = \begin{cases} 1.0, & RC_i \le 0 \\ 1.5, & 0 < RC_i < 1.0 \\ \mathrm{clip}\left(\sqrt{\frac{RC^*}{RC_i}},\; 0.5,\; 2.0\right), & RC_i \ge 1.0 \end{cases}
+$$
+
+   Raw weights $w_i^{\text{raw}} = w_i m_i / \sum_j w_j m_j$ are iteratively projected onto `[eff_min, eff_max]` summing to 1.0, where `eff_max = max(w_max, 1.05 / n)` and `eff_min = min(w_min, 0.95 / n)`.
 
 2. **Exact Unconstrained Risk Parity (`solve_risk_parity_ccd`):**
    Implements Spinu (2013) / Griveau-Billion et al. (2013) Cyclical Coordinate Descent on the strictly convex objective in unnormalized coordinates $x > 0$ (no clamping applied to $x_i$):
-   $$\min_{x > 0} \; \frac{1}{2} x^T \Sigma x - \sum_{i=1}^{n} b_i \ln(x_i)$$
+
+$$
+\min_{x > 0} \; \frac{1}{2} x^T \Sigma x - \sum_{i=1}^{n} b_i \ln(x_i)
+$$
+
    with exact coordinate updates for each $i = 1, \dots, n$:
-   $$c_i = (\Sigma x)_i - \Sigma_{ii} x_i, \qquad x_i \leftarrow \frac{-c_i + \sqrt{c_i^2 + 4 \Sigma_{ii} b_i}}{2 \Sigma_{ii}}$$
+
+$$
+c_i = (\Sigma x)_i - \Sigma_{ii} x_i, \qquad x_i \leftarrow \frac{-c_i + \sqrt{c_i^2 + 4 \Sigma_{ii} b_i}}{2 \Sigma_{ii}}
+$$
+
    At convergence, weights are normalized as $w = x / \sum_j x_j$, verifying $\max_i |RC_i(w) - b_i| < \text{tol}$.
 
 3. **Liquidity-Constrained Risk Parity (`solve_liquidity_constrained_risk_parity`):**
-   Computes per-asset ADV upper bounds in base currency for portfolio value $V$ and maximum exit horizon $d_{\max}$ (default 5.0 trading days, $w_{\max} = 0.30$):
-   $$\text{adv\_cap}_i = \frac{0.20 \cdot \text{ADV}_i \cdot d_{\max} \cdot P_i}{V}, \qquad u_i = \min(w_{\max}, \text{adv\_cap}_i)$$
-   If $\sum_i u_i < 1.0$, the solver relaxes $w_{\max}$ proportionally across assets with ADV headroom when $\sum_i \text{adv\_cap}_i \ge 1.0$; if even aggregate ADV capacity falls below 1.0, it scales bounds proportionally to restore feasibility and emits a `RuntimeWarning`. Normalized weights are solved via `scipy.optimize.minimize(..., method="SLSQP")`:
-   $$\min_{w} \sum_{i=1}^{n} \bigl(RC_i(w) - 100 b_i\bigr)^2 \quad \text{s.t.} \quad \sum_{i=1}^{n} w_i = 1, \quad 0 \le w_i \le u_i$$
+   Computes per-asset ADV upper bounds in base currency for portfolio value $V$ and maximum exit horizon $d_{\max}$ (default 5.0 trading days, `max_weight = 0.30`):
+
+$$
+u_i^{\text{adv}} = \frac{0.20 \cdot \text{ADV}_i \cdot d_{\max} \cdot P_i}{V}, \qquad u_i = \min(w_{\max}, u_i^{\text{adv}})
+$$
+
+   If $\sum_i u_i < 1.0$, the solver relaxes `max_weight` proportionally across assets with ADV headroom when $\sum_i u_i^{\text{adv}} \ge 1.0$; if even aggregate ADV capacity falls below 1.0, it scales bounds proportionally to restore feasibility and emits a `RuntimeWarning`. Normalized weights are solved via `scipy.optimize.minimize(..., method="SLSQP")`:
+
+$$
+\min_{w} \sum_{i=1}^{n} \bigl(RC_i(w) - 100 b_i\bigr)^2 \quad \text{s.t.} \quad \sum_{i=1}^{n} w_i = 1, \quad 0 \le w_i \le u_i
+$$
 
 ### 3.5 Tail Risk & Currency-Matched Performance Ratios
 - **Historical VaR & CVaR (`calculate_var_cvar`, $\alpha = 1 - \text{confidence}$):**
-  $$\text{cutoff} = \operatorname{percentile}(r, 100\alpha), \quad \text{VaR} = \max(0, -100 \cdot \text{cutoff}), \quad \text{CVaR} = \max\!\left(0, -100 \cdot \operatorname{mean}(r \mid r \le \text{cutoff})\right)$$
+
+$$
+\text{cutoff} = \mathrm{percentile}(r, 100\alpha), \quad \text{VaR} = \max(0, -100 \cdot \text{cutoff}), \quad \text{CVaR} = \max\left(0, -100 \cdot \mathrm{mean}(r \mid r \le \text{cutoff})\right)
+$$
+
   Parametric Normal VaR is computed alongside as $\max(0, -100(\mu + \Phi^{-1}(\alpha)\sigma))$.
+
 - **Risk-Adjusted Ratios (`calculate_risk_adjusted_ratios`, 252 trading days/yr):**
-  Using currency-matched annual risk-free rates (`USD`: 4.5%, `INR`: 6.5%, `EUR`: 3.0%, `GBP`: 4.5%), $r_{f,\text{daily}} = r_f / 252$, and $e_t = r_t - r_{f,\text{daily}}$:
-  $$\text{Sharpe} = \frac{\bar{e}}{\sigma_r}\sqrt{252}, \qquad \text{Sortino} = \frac{\bar{e}}{\sqrt{\operatorname{mean}(\min(e_t, 0)^2)}}\sqrt{252}, \qquad \text{Calmar} = \frac{\text{Ann. Return}}{|\text{MDD}|}$$
-- **Maximum Drawdown (`calculate_max_drawdown`):** $\text{MDD} = \min_t \frac{P_t - \max_{0 \le \tau \le t} P_\tau}{\max_{0 \le \tau \le t} P_\tau} \times 100$.
+  Using currency-matched annual risk-free rates (`USD`: 4.5%, `INR`: 6.5%, `EUR`: 3.0%, `GBP`: 4.5%), daily rate `r_f_daily = r_f / 252`, and excess return `e_t = r_t - r_f_daily`:
+
+$$
+\text{Sharpe} = \frac{\bar{e}}{\sigma_r}\sqrt{252}, \qquad \text{Sortino} = \frac{\bar{e}}{\sqrt{\mathrm{mean}(\min(e_t, 0)^2)}}\sqrt{252}, \qquad \text{Calmar} = \frac{\text{Ann. Return}}{|\text{MDD}|}
+$$
+
+- **Maximum Drawdown (`calculate_max_drawdown`):**
+
+$$
+\text{MDD} = \min_t \frac{P_t - \max_{0 \le \tau \le t} P_\tau}{\max_{0 \le \tau \le t} P_\tau} \times 100
+$$
+
 - **Monte Carlo Simulation (`run_monte_carlo`):** Generates 1,000 correlated 60-day paths via Cholesky factorization $\Sigma = LL^T$ (with eigenvalue clipping $\max(\lambda_i, 10^{-8})$ if empirical noise produces a non-PSD matrix).
 
 ---
@@ -143,7 +176,7 @@ All results below were generated deterministically by `python experiments/run_pa
 
 Universe (12 instruments spanning large-cap equities, small-cap ETFs, bonds, gold, and defensive utilities): `AAPL`, `MSFT`, `NVDA`, `TSLA`, `JPM`, `JNJ`, `XOM`, `IWM`, `IJR`, `TLT`, `GLD`, `XLU` (1,882 out-of-sample trading days, 89 monthly rebalances, warm-up from `2017-12-01`).
 
-| Strategy | Ann. Return (%) | Ann. Vol (%) | Sharpe | Sortino | Calmar | Max DD (%) | VaR$_{95}$ (%) | CVaR$_{95}$ (%) | Avg. Turnover (%) | Slip. (bps/yr) |
+| Strategy | Ann. Return (%) | Ann. Vol (%) | Sharpe | Sortino | Calmar | Max DD (%) | VaR₉₅ (%) | CVaR₉₅ (%) | Avg. Turnover (%) | Slip. (bps/yr) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Equal Weight (1/N) | 25.57 | 18.61 | 1.074 | 1.533 | 0.775 | -31.61 | 1.67 | 2.72 | 2.67 | 4.6 |
 | 1-Step Heuristic | 17.04 | 12.70 | 0.947 | 1.337 | 0.727 | -22.71 | 1.14 | 1.86 | 2.83 | 4.4 |
@@ -151,16 +184,16 @@ Universe (12 instruments spanning large-cap equities, small-cap ETFs, bonds, gol
 | **Liq.-Constrained RP (LW)** | **16.36** | **11.84** | **0.960** | **1.354** | **0.779** | **-20.36** | **1.06** | **1.75** | **2.79** | **4.3** |
 
 *Findings:*
-- Equal-weight achieved the highest raw return (25.57%) because the 2019–2026 sample was heavily propelled by `NVDA` and `TSLA`, but absorbed **18.61% volatility**, **-31.61% max drawdown**, and **2.72% daily CVaR$_{95}$**.
+- Equal-weight achieved the highest raw return (25.57%) because the 2019–2026 sample was heavily propelled by `NVDA` and `TSLA`, but absorbed **18.61% volatility**, **-31.61% max drawdown**, and **2.72% daily CVaR₉₅**.
 - Among the three risk-balancing strategies, **Liquidity-Constrained RP (Ledoit–Wolf)** achieved the highest **Sharpe (0.960)**, **Sortino (1.354)**, and **Calmar (0.779)** ratios—outperforming both the 1-step heuristic and exact sample-covariance CCD while incurring the lowest annual slippage drag (4.3 bps/yr) and turnover (2.79%).
-- Exact CCD RP (Sample) delivered the lowest overall volatility (11.45%), max drawdown (-19.78%), and CVaR$_{95}$ (1.69%).
+- Exact CCD RP (Sample) delivered the lowest overall volatility (11.45%), max drawdown (-19.78%), and CVaR₉₅ (1.69%).
 - Publication figures: `experiments/figures/equity_curves.pdf` and `experiments/figures/drawdown_comparison.pdf`.
 
 ### 5.2 Historical Crisis Stress Tests (252-Day Trailing Warm-Up)
 
 Each preset uses era-valid tickers (no post-crisis IPOs) with a 252-day trailing warm-up prior to crisis onset. Pre-crash Euler concentration diagnostics are shown in `experiments/figures/pre_crash_concentration.pdf`.
 
-| Crisis (Eval Window) | Strategy | Cum. Net (%) | Ann. Vol (%) | Sharpe | Max DD (%) | CVaR$_{95}$ (%) | Avg. Turnover (%) | Slip. Drag (%) |
+| Crisis (Eval Window) | Strategy | Cum. Net (%) | Ann. Vol (%) | Sharpe | Max DD (%) | CVaR₉₅ (%) | Avg. Turnover (%) | Slip. Drag (%) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **2008 GFC** (`2008-01-02`–`2009-06-29`) | Equal Weight (1/N) | -20.69 | 27.50 | -0.594 | -37.92 | 3.97 | 3.17 | 0.06 |
 | | 1-Step Heuristic | -11.78 | 17.55 | -0.647 | -23.95 | 2.40 | 3.34 | 0.07 |
@@ -176,9 +209,9 @@ Each preset uses era-valid tickers (no post-crisis IPOs) with a 252-day trailing
 | | Liq.-Constrained RP (LW) | -2.50 | 21.65 | -0.494 | -12.92 | 3.66 | 3.36 | 0.02 |
 
 *Key observations:*
-- In the **2008 GFC**, `XLF` and `XLE` drove disproportionate pre-crash risk while `TLT` carried negative risk contribution. Risk Parity strategies reduced peak-to-trough drawdown from **-37.92%** (equal weight) to **-17.30%** (Exact CCD) and **-23.56%** (Liq.-Constrained RP), cutting daily CVaR$_{95}$ nearly in half.
+- In the **2008 GFC**, `XLF` and `XLE` drove disproportionate pre-crash risk while `TLT` carried negative risk contribution. Risk Parity strategies reduced peak-to-trough drawdown from **-37.92%** (equal weight) to **-17.30%** (Exact CCD) and **-23.56%** (Liq.-Constrained RP), cutting daily CVaR₉₅ nearly in half.
 - In the **2020 COVID-19** shock, `NVDA` and `TSLA` dominated pre-crash risk; Exact CCD halved annualized volatility (27.35% vs. 56.38%), cut drawdown from -44.03% to -27.30%, and led all strategies in Sharpe (1.051).
-- In the **2025 AI & Power Selloff**, `NVDA`, `AVGO`, `VST`, and `CEG` exhibited elevated pre-crash Euler risk shares; all three risk-balancing approaches cut drawdown from -21.66% to between -9.87% and -12.99% and lowered daily CVaR$_{95}$ from 6.20% to 2.98%–3.68%.
+- In the **2025 AI & Power Selloff**, `NVDA`, `AVGO`, `VST`, and `CEG` exhibited elevated pre-crash Euler risk shares; all three risk-balancing approaches cut drawdown from -21.66% to between -9.87% and -12.99% and lowered daily CVaR₉₅ from 6.20% to 2.98%–3.68%.
 
 ---
 

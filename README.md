@@ -130,7 +130,12 @@ $$
 
 ### 3.4 Risk Parity Solvers
 
-1. **1-Step Damped Heuristic (`rebalance_heuristic_1step`):** Uses $\text{clip}(\sqrt{\text{Target RC} / \text{RC}_i}, 0.5, 2.0)$ (neutral $1.0\times$ for $\text{RC}_i \le 0$, capped $1.5\times$ for $0 < \text{RC}_i < 1$), projected onto $[w_{\min}, w_{\max}]$.
+1. **1-Step Damped Heuristic (`rebalance_heuristic_1step`):** Uses a bounded square-root multiplier (neutral `1.0x` for `RC_i <= 0`, capped `1.5x` for `0 < RC_i < 1`), projected onto `[w_min, w_max]`:
+
+$$
+\text{multiplier}_i = \mathrm{clip}\left(\sqrt{\frac{\text{Target RC}}{\text{RC}_i}}, \; 0.5, \; 2.0\right)
+$$
+
 2. **Exact Unconstrained Risk Parity (`solve_risk_parity_ccd`):** Spinu (2013) Cyclical Coordinate Descent solving $\min_{x > 0} \frac{1}{2} x^T \Sigma x - \sum_i b_i \ln(x_i)$ with exact updates (no clamping on $x_i$):
 
 $$
@@ -142,13 +147,13 @@ $$
 3. **Liquidity-Constrained Risk Parity (`solve_liquidity_constrained_risk_parity`):** SLSQP minimizing $\sum_i (\text{RC}_i(w) - 100 b_i)^2$ subject to $\sum_i w_i = 1$ and $0 \le w_i \le u_i$, where:
 
 $$
-u_i = \min\!\left(w_{\max},\; \frac{0.20 \cdot \text{ADV}_{30, i} \cdot d_{\max} \cdot P_i}{V}\right)
+u_i = \min\left(w_{\max},\; \frac{0.20 \cdot \text{ADV}_{30, i} \cdot d_{\max} \cdot P_i}{V}\right)
 $$
 
 ### 3.5 Tail Risk, Ratios & Monte Carlo
-- **Historical VaR / CVaR (95%, 1-day):** Non-negative loss percentages; CVaR averages tail returns at or below the 5th-percentile cutoff ($\text{CVaR}_{95} \ge \text{VaR}_{95} \ge 0$). Parametric Normal VaR is computed alongside.
-- **Annualized Ratios (252 trading days):** Currency-matched Sharpe, Sortino (downside deviation vs. daily $r_f$), and Calmar ratios.
-- **Monte Carlo Simulation:** 1,000 correlated 60-day paths via Cholesky factorization $L = \text{chol}(\mathbf{\Sigma}_{\text{PSD}})$ with spectral clipping $\max(\lambda_i, 10^{-8})$ for robustness.
+- **Historical VaR / CVaR (95%, 1-day):** Non-negative loss percentages; CVaR averages tail returns at or below the 5th-percentile cutoff (`CVaR₉₅ >= VaR₉₅ >= 0`). Parametric Normal VaR is computed alongside.
+- **Annualized Ratios (252 trading days):** Currency-matched Sharpe, Sortino (downside deviation vs. daily `r_f`), and Calmar ratios.
+- **Monte Carlo Simulation:** 1,000 correlated 60-day paths via Cholesky factorization $L = \mathrm{chol}(\mathbf{\Sigma}_{\text{PSD}})$ with spectral clipping $\max(\lambda_i, 10^{-8})$ for robustness.
 
 ---
 
