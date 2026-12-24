@@ -1673,16 +1673,28 @@ if selected_view == "Portfolio Diagnostic":
 
             with col_rb:
                 st.markdown("<div class='section-title'><span class='gradient-mint'>Risk Parity</span> Solver Comparison</div>", unsafe_allow_html=True)
-                st.caption(
-                    f"Side-by-side weights using {cov_label} covariance and trailing {DEFAULT_ADV_WINDOW}d ADV caps (max 30% weight, max 5d exit). "
-                    f"1-Step Heuristic shifts annualized volatility from {analysis_result.annualized_portfolio_volatility_pct:.1f}% to "
-                    f"{analysis_result.rebalanced_annualized_volatility_pct:.1f}% ({analysis_result.rebalance_volatility_delta_pct:+.1f}%)."
-                )
+                st.caption("Goal: Adjust money % so every holding shares risk more evenly (max 30% per asset, max 5-day exit limit).")
 
+                simple_display = []
                 rebal_display = []
                 for idx_h, h in enumerate(analysis_result.holdings):
                     ccd_pct = float(analysis_result.ccd_weights[idx_h]) * 100.0 if idx_h < len(analysis_result.ccd_weights) else 0.0
                     liq_pct = float(analysis_result.liq_rp_weights[idx_h]) * 100.0 if idx_h < len(analysis_result.liq_rp_weights) else 0.0
+                    diff = liq_pct - h.weight_pct
+                    if diff <= -2.0:
+                        action_str = f"Trim ({diff:+.1f}%)"
+                    elif diff >= 2.0:
+                        action_str = f"Add ({diff:+.1f}%)"
+                    else:
+                        action_str = "Hold"
+
+                    simple_display.append({
+                        "Ticker": h.ticker,
+                        "Current Money %": f"{h.weight_pct:.1f}%",
+                        "Current Risk %": f"{h.risk_contribution_pct:.1f}%",
+                        "Suggested Target %": f"{liq_pct:.1f}%",
+                        "Action": action_str,
+                    })
                     rebal_display.append({
                         "Ticker": h.ticker,
                         "Current Wt %": f"{h.weight_pct:.1f}%",
@@ -1691,7 +1703,15 @@ if selected_view == "Portfolio Diagnostic":
                         "Liquidity-Constrained RP %": f"{liq_pct:.1f}%",
                         "Current RC %": f"{h.risk_contribution_pct:.1f}%",
                     })
-                st.dataframe(pd.DataFrame(rebal_display), use_container_width=True)
+
+                st.dataframe(pd.DataFrame(simple_display), use_container_width=True, hide_index=True)
+
+                with st.expander("View Technical Solver Comparison (1-Step Heuristic vs. Exact CCD vs. Constrained RP)"):
+                    st.dataframe(pd.DataFrame(rebal_display), use_container_width=True, hide_index=True)
+                    st.caption(
+                        "1-Step Heuristic is an approximate nudge; Exact CCD is unconstrained equal-risk math (Spinu 2013); "
+                        "Constrained RP adds the 30% max-weight and 5-day ADV exit caps."
+                    )
 
             # -----------------------------------------------------------------
             # Covariance-Aware Monte Carlo Scenarios
