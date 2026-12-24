@@ -223,7 +223,7 @@ RUN_ONLINE_SMOKE=1 pytest tests/test_smoke.py -v
 
 ## 6. How to Use the Application
 
-> **Live App:** [https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
+> **Live App:** [Visit Live App](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
 
 #### Step 1 — Build Your Portfolio Directly on the Home Page
 - Use the inline **data editor** to edit tickers/shares directly, **or** search by company name or exact ticker in **Add Stock Inline → Search Company or Ticker**.
