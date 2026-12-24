@@ -513,6 +513,51 @@ def fetch_historical_prices_and_volumes(
     return close_df, volume_df, metadata_map, fetch_time
 
 
+def align_fx_to_calendar(
+    fx_series: pd.Series,
+    target_index: pd.DatetimeIndex,
+    from_currency: str = "",
+    to_currency: str = "",
+) -> pd.Series:
+    """
+    Aligns an FX rate series onto an equity trading calendar index:
+    - Validates that the FX series has at least one valid numeric observation.
+    - Normalizes both indices to timezone-naive date-only timestamps.
+    - Reindexes onto the sorted union of dates, applies full `.ffill().bfill()`,
+      and extracts the target calendar dates with the original `target_index`.
+    """
+    fx_clean = pd.to_numeric(fx_series, errors="coerce").dropna()
+    if fx_clean.empty:
+        pair_label = f"{from_currency}/{to_currency}".strip("/") or "FX"
+        raise FXConversionError(
+            f"Missing FX rate observations when aligning {pair_label} to trading calendar."
+        )
+
+    fx_dt = pd.to_datetime(fx_clean.index)
+    if fx_dt.tz is not None:
+        fx_dt = fx_dt.tz_localize(None)
+    fx_dt = fx_dt.normalize()
+    fx_clean = pd.Series(fx_clean.values, index=fx_dt, dtype=float)
+    fx_clean = fx_clean.groupby(level=0).last().sort_index()
+
+    target_dt = pd.to_datetime(target_index)
+    if target_dt.tz is not None:
+        target_dt = target_dt.tz_localize(None)
+    target_dt = target_dt.normalize()
+
+    union_idx = fx_clean.index.union(target_dt).sort_values()
+    aligned = fx_clean.reindex(union_idx).ffill().bfill().reindex(target_dt)
+
+    if aligned.isna().any():
+        pair_label = f"{from_currency}/{to_currency}".strip("/") or "FX"
+        raise FXConversionError(
+            f"Missing FX rate observations when aligning {pair_label} to trading calendar."
+        )
+
+    aligned.index = target_index
+    return aligned
+
+
 def fetch_fx_history(
     from_currency: str,
     to_currency: str,
@@ -595,19 +640,13 @@ def fetch_fx_history(
             f"Details: {last_err or 'No data returned.'}"
         )
 
-    # Normalize timezone if needed
+    # Align to target equity calendar using date-only normalized union + ffill/bfill
     if target_index is not None:
-        if hasattr(fx_series.index, "tz") and fx_series.index.tz is not None:
-            fx_series.index = fx_series.index.tz_localize(None)
-        if hasattr(target_index, "tz") and target_index.tz is not None:
-            norm_target = target_index.tz_localize(None)
-        else:
-            norm_target = target_index
-
-        fx_series = fx_series.reindex(norm_target).ffill(limit=5).bfill(limit=5)
-        if fx_series.isna().any():
-            raise FXConversionError(
-                f"Missing FX rate observations when aligning {from_curr}/{to_curr} to trading calendar."
-            )
+        fx_series = align_fx_to_calendar(
+            fx_series=fx_series,
+            target_index=target_index,
+            from_currency=from_curr,
+            to_currency=to_curr,
+        )
 
     return fx_series

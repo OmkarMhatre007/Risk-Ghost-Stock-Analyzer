@@ -81,6 +81,7 @@ import src.data_provider as _dp_mod
 if not (
     hasattr(_dp_mod, "find_dual_class_siblings_in_portfolio")
     and hasattr(_dp_mod, "is_likely_exact_ticker")
+    and hasattr(_dp_mod, "align_fx_to_calendar")
 ):
     _dp_mod = importlib.reload(_dp_mod)
 
@@ -92,6 +93,7 @@ from src.data_provider import (
     MarketDataError,
     TickerNotFoundError,
     UnsupportedInstrumentError,
+    align_fx_to_calendar,
     calculate_trailing_adv,
     fetch_fx_history,
     fetch_historical_prices_and_volumes,
@@ -1082,20 +1084,13 @@ if selected_view == "Portfolio Diagnostic":
                             period=lookback_window,
                             start_date=active_start,
                             end_date=active_end,
-                        ).copy()
-                        if hasattr(fx_series.index, "tz") and fx_series.index.tz is not None:
-                            fx_series.index = fx_series.index.tz_localize(None)
-                        norm_target = (
-                            close_df.index.tz_localize(None)
-                            if hasattr(close_df.index, "tz") and close_df.index.tz is not None
-                            else close_df.index
                         )
-                        fx_aligned = fx_series.reindex(norm_target).ffill(limit=5).bfill(limit=5)
-                        if fx_aligned.isna().any():
-                            raise FXConversionError(
-                                f"Missing FX rate observations when aligning {t_curr}/{base_currency} to trading calendar."
-                            )
-                        fx_aligned.index = close_df.index
+                        fx_aligned = align_fx_to_calendar(
+                            fx_series=fx_series,
+                            target_index=close_df.index,
+                            from_currency=t_curr,
+                            to_currency=base_currency,
+                        )
                         base_prices_df[t] = close_df[t] * fx_aligned
                         fx_pairs.append(f"{t_curr}->{base_currency}")
 
