@@ -5,7 +5,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Tests Passing](https://img.shields.io/badge/tests-30%20passed-brightgreen.svg)](tests/)
 
-#### Live App: [https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
+#### Live App: [Visit Live App](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
 #### Research Report: [Read the full methodology & empirical results report (`docs/REPORT.md`)](docs/REPORT.md)
 
 ---
