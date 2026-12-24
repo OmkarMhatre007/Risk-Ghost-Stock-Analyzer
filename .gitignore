@@ -32,3 +32,9 @@ Desktop.ini
 # Matplotlib cache
 .matplotlib/
 
+# Local temp / scratch artifacts
+*.tmp
+*.bak
+*.log
+tmp/
+

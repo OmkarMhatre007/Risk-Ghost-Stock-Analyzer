@@ -192,45 +192,7 @@ st.markdown(
         font-weight: 800;
     }
 
-    /* Legacy compatibility class */
-    .hero-gradient {
-        background: linear-gradient(90deg, #ff9f0a 0%, #ff5e3a 45%, #ff2d55 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        display: inline;
-        font-weight: 800;
-    }
-    .apple-nav {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 16px 28px;
-        background: rgba(22, 22, 23, 0.85);
-        backdrop-filter: blur(25px);
-        -webkit-backdrop-filter: blur(25px);
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 980px;
-        box-shadow: 0 4px 30px rgba(0, 0, 0, 0.5);
-        margin-bottom: 36px;
-    }
-
-    .apple-nav-brand {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        font-size: 1.25rem;
-        font-weight: 700;
-        letter-spacing: -0.02em;
-        color: #ffffff !important;
-        text-decoration: none;
-    }
-
-    .apple-nav-brand-symbol {
-        color: #2997ff;
-        font-size: 1.35rem;
-    }
-
-    /* Apple Careers Editorial Hero Section */
+    /* Editorial Hero Section */
     .hero-eyebrow {
         font-size: 1.1rem;
         font-weight: 700;
@@ -249,14 +211,6 @@ st.markdown(
         max-width: 980px;
     }
 
-    /* Iconic Apple Cyan-Blue-Purple Gradient */
-    .hero-gradient {
-        background: linear-gradient(90deg, #30b0c7 0%, #2997ff 45%, #af52de 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        display: inline;
-    }
-
     .hero-columns {
         display: grid;
         grid-template-columns: 1fr 1fr;
@@ -271,48 +225,7 @@ st.markdown(
         color: #a1a1a6 !important;
     }
 
-    /* Apple Careers Feature Cards (2x2 Grid) */
-    .showcase-grid {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 24px;
-        margin-bottom: 48px;
-    }
-
-    .showcase-card {
-        background: #161617;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 28px;
-        padding: 40px 36px;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        min-height: 280px;
-        box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4);
-        transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.25s ease;
-    }
-
-    .showcase-card:hover {
-        transform: translateY(-3px);
-        border-color: rgba(255, 255, 255, 0.25);
-    }
-
-    .showcase-title {
-        font-size: 2.2rem;
-        font-weight: 700;
-        letter-spacing: -0.03em;
-        color: #ffffff !important;
-        margin-bottom: 12px;
-    }
-
-    .showcase-desc {
-        font-size: 1.05rem;
-        line-height: 1.5;
-        color: #a1a1a6 !important;
-        margin-bottom: 28px;
-    }
-
-    /* Apple Pill Buttons */
+    /* Pill Buttons */
     .apple-white-pill {
         display: inline-block;
         background-color: #ffffff !important;
