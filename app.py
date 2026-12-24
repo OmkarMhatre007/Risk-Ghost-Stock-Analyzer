@@ -1391,12 +1391,22 @@ if selected_view == "Portfolio Diagnostic":
             hs = analysis_result.health_score
             if hs:
                 t_score = float(hs["total_score"])
-                if t_score >= 70.0:
-                    hs_color, hs_badge = "#30d158", "Strong"
-                elif t_score >= 45.0:
-                    hs_color, hs_badge = "#ff9f0a", "Moderate"
+                hs_badge = str(
+                    hs.get("rating")
+                    or (
+                        "Resilient"
+                        if t_score >= 75.0
+                        else ("Moderate" if t_score >= 55.0 else ("Fragile" if t_score >= 35.0 else "High Risk"))
+                    )
+                )
+                if hs_badge in ("Resilient", "Strong"):
+                    hs_color = "#30d158"
+                elif hs_badge == "Moderate":
+                    hs_color = "#ff9f0a"
+                elif hs_badge == "Fragile":
+                    hs_color = "#ff6961"
                 else:
-                    hs_color, hs_badge = "#ff453a", "Fragile"
+                    hs_color = "#ff453a"
 
                 col_hs_main, col_hs_bars = st.columns([1.15, 2.2])
                 with col_hs_main:

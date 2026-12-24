@@ -640,6 +640,80 @@ def test_health_score_bounds():
             assert 0.0 <= score[key] <= 25.0, f"{key} out of bounds: {score[key]}"
 
 
+def test_health_score_critical_concentration_penalty():
+    """
+    Confirms that an 82% Top-2 concentrated, negative-Sharpe portfolio is capped
+    under the hard-limit gate at <= 54.9 ("Fragile").
+    """
+    score = calculate_portfolio_health_score(
+        rc_pct=np.array([50.0, 32.0, 8.0, 6.0, 4.0]),
+        weights=np.array([0.20] * 5),
+        max_days_to_exit=0.1,
+        max_slippage_pct=0.05,
+        cvar_95_pct=2.8,
+        sharpe_ratio=-0.25,
+    )
+    assert score["top2_rc_pct"] == 82.0
+    assert score["total_score"] <= 54.9
+    assert score["rating"] in ("Fragile", "High Risk")
+
+
+def test_small_2asset_equal_risk_parity():
+    """
+    N=2 small retail portfolio at exact equal risk parity ([50%, 50%]):
+    div_ratio == 1.0, concentration_score == 25.0, rating == "Resilient".
+    """
+    score = calculate_portfolio_health_score(
+        rc_pct=np.array([50.0, 50.0]),
+        weights=np.array([0.50, 0.50]),
+        max_days_to_exit=0.002,
+        max_slippage_pct=0.05,
+        cvar_95_pct=0.9,
+        sharpe_ratio=1.6,
+    )
+    assert np.isclose(score["div_ratio"], 1.0, atol=1e-6)
+    assert np.isclose(score["n_eff"], 2.0, atol=1e-4)
+    assert np.isclose(score["concentration_score"], 25.0, atol=1e-4)
+    assert score["rating"] == "Resilient"
+
+
+def test_portfolio1_extreme_concentration_blocked():
+    """
+    Extreme concentration (Top-2 RC = 91.2%), elevated CVaR (5.85%), negative Sharpe (-0.48),
+    even with near-perfect liquidity (24.9/25), is blocked by the hard-limit gate at <= 34.9 ("High Risk").
+    """
+    score = calculate_portfolio_health_score(
+        rc_pct=np.array([65.0, 26.2, 4.8, 2.5, 1.5]),
+        weights=np.array([0.20] * 5),
+        max_days_to_exit=0.01,
+        max_slippage_pct=0.02,
+        cvar_95_pct=5.85,
+        sharpe_ratio=-0.48,
+    )
+    assert np.isclose(score["top2_rc_pct"], 91.2, atol=1e-2)
+    assert score["liquidity_score"] >= 24.5
+    assert score["total_score"] <= 34.9
+    assert score["rating"] == "High Risk"
+
+
+def test_large_institutional_illiquid_book():
+    """
+    Large $50M institutional book with max_days_to_exit = 12.0:
+    Liquidity score is heavily penalized and the hard-limit gate forces "High Risk".
+    """
+    score = calculate_portfolio_health_score(
+        rc_pct=np.array([25.0, 25.0, 25.0, 25.0]),
+        weights=np.array([0.25] * 4),
+        max_days_to_exit=12.0,
+        max_slippage_pct=2.5,
+        cvar_95_pct=1.4,
+        sharpe_ratio=1.3,
+    )
+    assert score["liquidity_score"] == 0.0
+    assert score["total_score"] <= 34.9
+    assert score["rating"] == "High Risk"
+
+
 def test_ledoit_wolf_psd():
     """
     Verifies Ledoit-Wolf (and EWMA / sample) covariance matrices are symmetric

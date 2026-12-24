@@ -40,6 +40,10 @@ class HealthScoreResult(TypedDict):
     liquidity_score: float
     tail_risk_score: float
     efficiency_score: float
+    top2_rc_pct: float
+    n_eff: float
+    div_ratio: float
+    rating: str
     formula_note: str
 
 DEFAULT_RISK_FREE_RATES: Dict[str, float] = {
@@ -632,31 +636,37 @@ def calculate_portfolio_health_score(
     sharpe_ratio: float,
 ) -> HealthScoreResult:
     """
-    Transparent heuristic 0-100 Composite Portfolio Health Score built from
-    4 equally weighted sub-scores (each clamped to [0.0, 25.0]):
+    Scale-invariant institutional heuristic 0-100 Composite Portfolio Health Score
+    built from 4 equally weighted sub-scores (0.0 to 25.0 each) plus hard-limit gates:
 
-    1. concentration_score (0-25): Normalized Herfindahl-Hirschman Index (HHI)
-       of positive risk contributions (for N > 1):
-           rc_pos = max(rc_pct, 0)
-           s_i = rc_pos_i / sum(rc_pos)   (uniform 1/N if sum(rc_pos) == 0)
-           hhi = sum(s_i^2)
-           nhhi = (hhi - 1/N) / (1 - 1/N)
-           concentration_score = 25 * (1 - clip(nhhi, 0, 1))
-       (For N == 1, concentration_score = 0.0.)
+    1. concentration_score (0-25): Scale-invariant Risk-Based Effective N:
+           rc_pos = max(rc_pct / 100.0, 0.0)
+           rc_norm = rc_pos / sum(rc_pos)   (uniform 1/N if sum == 0)
+           hhi = sum(rc_norm^2)
+           n_eff = 1.0 / hhi
+           div_ratio = clip((n_eff - 1.0) / (N - 1.0), 0.0, 1.0)   (0.0 if N == 1)
+           concentration_score = 25.0 * (div_ratio ** 1.5)
 
-    2. liquidity_score (0-25): Linear penalty on worst-case exit horizon (10 d floor)
-       and worst-case slippage (5% floor):
-           days_comp = 12.5 * max(0, 1 - max(0, max_days_to_exit) / 10.0)
-           slip_comp = 12.5 * max(0, 1 - max(0, max_slippage_pct) / 5.0)
-           liquidity_score = clip(days_comp + slip_comp, 0, 25)
+    2. liquidity_score (0-25): Scale-aware exit horizon (fractional days) and slippage:
+           days_score = 15.0 * max(0.0, 1.0 - max(0.0, max_days_to_exit) / 10.0)
+           slip_score = 10.0 * max(0.0, 1.0 - max(0.0, max_slippage_pct) / 2.0)
+           liquidity_score = clip(days_score + slip_score, 0.0, 25.0)
 
-    3. tail_risk_score (0-25): Linear penalty on daily 95% CVaR (8% floor):
-           tail_risk_score = clip(25 * (1 - max(0, cvar_95_pct) / 8.0), 0, 25)
+    3. tail_risk_score (0-25): Daily 95% CVaR linear decay between 1.0% and 5.0%:
+           tail_risk_score = interp(cvar_95_pct, [1.0, 5.0], [25.0, 0.0])
 
-    4. efficiency_score (0-25): Linear mapping of annualized Sharpe Ratio from [-0.5, 2.0]:
-           efficiency_score = clip(25 * (sharpe_ratio + 0.5) / 2.5, 0, 25)
+    4. efficiency_score (0-25): Annualized Sharpe piecewise linear mapping:
+           efficiency_score = interp(sharpe_ratio, [-0.5, 0.0, 1.0, 2.0], [0.0, 8.0, 18.0, 25.0])
 
-    total_score = concentration_score + liquidity_score + tail_risk_score + efficiency_score
+    5. Institutional Hard-Limit Rating Gate:
+           raw_total = concentration_score + liquidity_score + tail_risk_score + efficiency_score
+           - If n_eff < 1.5 OR cvar_95_pct >= 5.0 OR max_days_to_exit >= 10.0:
+                 total_score = min(raw_total, 34.9), rating = "High Risk"
+           - Else if (N >= 4 and top2_rc_pct >= 75.0) OR sharpe_ratio < 0.0 OR max_days_to_exit >= 5.0:
+                 total_score = min(raw_total, 54.9), rating = "High Risk" if total_score < 35.0 else "Fragile"
+           - Else:
+                 total_score = raw_total
+                 >= 75.0 -> "Resilient", 55.0-74.9 -> "Moderate", 35.0-54.9 -> "Fragile", < 35.0 -> "High Risk"
     """
     rc_arr = np.asarray(rc_pct, dtype=float).ravel()
     w_arr = np.asarray(weights, dtype=float).ravel()
@@ -664,24 +674,48 @@ def calculate_portfolio_health_score(
         raise ValueError("rc_pct and weights must be non-empty arrays of equal length.")
 
     n = len(rc_arr)
-    if n == 1:
-        concentration_score = 0.0
+    top2_rc_pct = float(np.sum(np.sort(rc_arr)[::-1][: min(2, n)]))
+
+    rc_pos = np.maximum(rc_arr / 100.0, 0.0)
+    rc_sum = float(np.sum(rc_pos))
+    rc_norm = (rc_pos / rc_sum) if rc_sum > 0.0 else np.full(n, 1.0 / n, dtype=float)
+    hhi = float(np.sum(rc_norm ** 2))
+    n_eff = float(1.0 / hhi) if hhi > 0.0 else 1.0
+
+    if n >= 2:
+        div_ratio = float(np.clip((n_eff - 1.0) / (n - 1.0), 0.0, 1.0))
+        concentration_score = float(np.clip(25.0 * (div_ratio ** 1.5), 0.0, 25.0))
     else:
-        rc_pos = np.maximum(rc_arr, 0.0)
-        rc_sum = float(np.sum(rc_pos))
-        rc_shares = (rc_pos / rc_sum) if rc_sum > 0.0 else np.full(n, 1.0 / n, dtype=float)
-        hhi = float(np.sum(rc_shares ** 2))
-        nhhi = (hhi - 1.0 / n) / (1.0 - 1.0 / n)
-        concentration_score = float(np.clip(25.0 * (1.0 - np.clip(nhhi, 0.0, 1.0)), 0.0, 25.0))
+        div_ratio = 0.0
+        concentration_score = 0.0
 
-    days_comp = 12.5 * max(0.0, 1.0 - max(0.0, float(max_days_to_exit)) / 10.0)
-    slip_comp = 12.5 * max(0.0, 1.0 - max(0.0, float(max_slippage_pct)) / 5.0)
-    liquidity_score = float(np.clip(days_comp + slip_comp, 0.0, 25.0))
+    days_score = 15.0 * max(0.0, 1.0 - max(0.0, float(max_days_to_exit)) / 10.0)
+    slip_score = 10.0 * max(0.0, 1.0 - max(0.0, float(max_slippage_pct)) / 2.0)
+    liquidity_score = float(np.clip(days_score + slip_score, 0.0, 25.0))
 
-    tail_risk_score = float(np.clip(25.0 * (1.0 - max(0.0, float(cvar_95_pct)) / 8.0), 0.0, 25.0))
-    efficiency_score = float(np.clip(25.0 * (float(sharpe_ratio) + 0.5) / 2.5, 0.0, 25.0))
+    tail_risk_score = float(np.interp(float(cvar_95_pct), [1.0, 5.0], [25.0, 0.0]))
+    efficiency_score = float(
+        np.interp(float(sharpe_ratio), [-0.5, 0.0, 1.0, 2.0], [0.0, 8.0, 18.0, 25.0])
+    )
 
-    total_score = float(concentration_score + liquidity_score + tail_risk_score + efficiency_score)
+    raw_total = float(concentration_score + liquidity_score + tail_risk_score + efficiency_score)
+
+    if n_eff < 1.5 or float(cvar_95_pct) >= 5.0 or float(max_days_to_exit) >= 10.0:
+        total_score = min(raw_total, 34.9)
+        rating = "High Risk"
+    elif (n >= 4 and top2_rc_pct >= 75.0) or float(sharpe_ratio) < 0.0 or float(max_days_to_exit) >= 5.0:
+        total_score = min(raw_total, 54.9)
+        rating = "High Risk" if total_score < 35.0 else "Fragile"
+    else:
+        total_score = raw_total
+        if total_score >= 75.0:
+            rating = "Resilient"
+        elif total_score >= 55.0:
+            rating = "Moderate"
+        elif total_score >= 35.0:
+            rating = "Fragile"
+        else:
+            rating = "High Risk"
 
     return {
         "total_score": round(total_score, 2),
@@ -689,11 +723,15 @@ def calculate_portfolio_health_score(
         "liquidity_score": round(liquidity_score, 2),
         "tail_risk_score": round(tail_risk_score, 2),
         "efficiency_score": round(efficiency_score, 2),
+        "top2_rc_pct": round(top2_rc_pct, 2),
+        "n_eff": round(n_eff, 2),
+        "div_ratio": round(div_ratio, 4),
+        "rating": rating,
         "formula_note": (
-            "Heuristic 0-100 score = Concentration(25, normalized RC HHI) + "
-            "Liquidity(25, max exit days vs 10d & max slippage vs 5%) + "
-            "Tail Risk(25, daily 95% CVaR vs 8%) + "
-            "Efficiency(25, annualized Sharpe mapped linearly from -0.5 to 2.0)."
+            "Heuristic 0-100 score = Concentration(25, 25*div_ratio^1.5 from Effective N) + "
+            "Liquidity(25, 15*(1-days/10) + 10*(1-slip/2)) + "
+            "Tail Risk(25, CVaR95 1%->5%) + Efficiency(25, Sharpe -0.5..2.0), "
+            "with hard-limit caps at <=34.9 (High Risk) and <=54.9 (Fragile)."
         ),
     }
 
