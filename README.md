@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Live App](https://img.shields.io/badge/Live%20App-Streamlit%20Cloud-FF4B4B?logo=streamlit)](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Tests Passing](https://img.shields.io/badge/tests-30%20passed-brightgreen.svg)](tests/)
+[![Tests Passing](https://img.shields.io/badge/tests-34%20passed-brightgreen.svg)](tests/)
 
 #### Live App: [Visit Live App](https://risk-ghost-stock-analyzer-a2gmf7buzk5ms6icvqludo.streamlit.app/)
 #### Research Report: [Read the full methodology & empirical results report (`docs/REPORT.md`)](docs/REPORT.md)
@@ -27,7 +27,7 @@ Retail portfolio dashboards typically display only **Weight %** (capital allocat
   1. Damped 1-Step Heuristic (`rebalance_heuristic_1step`, baseline alias of `rebalance_to_equal_risk`)
   2. Exact Unconstrained Risk Parity via **Spinu (2013) Cyclical Coordinate Descent (CCD)**
   3. **Liquidity-Constrained Risk Parity** via **SLSQP** with per-asset ADV exit-horizon caps and weight caps
-* **Composite 0–100 Health Score (UI Heuristic):** Four equally weighted sub-scores (0–25 each): Concentration, Liquidity, Tail Risk, and Efficiency
+* **Composite 0–100 Health Score (UI Heuristic):** Scale-invariant **Effective N** concentration, scale-aware fractional-day liquidity, regime-realistic 95% CVaR (`1% → 5%`), currency-matched Sharpe efficiency, and an **Institutional Hard-Limit Rating Gate** (`Resilient`, `Moderate`, `Fragile`, `High Risk`) so high liquidity cannot mask extreme concentration or tail risk
 * **Historical Crisis Stress Tests:** One-click presets for **2008 GFC**, **2020 COVID-19 Crash**, and **Jan 2025 AI & Power Selloff**
 * **Covariance-Aware Monte Carlo:** 1,000 correlated 60-day paths via Cholesky factorization with spectral PSD clipping
 
@@ -41,7 +41,7 @@ Retail portfolio dashboards typically display only **Weight %** (capital allocat
 - **Dual-Class Awareness:** Known dual-class issuers (e.g., `GOOGL` Class A Voting vs. `GOOG` Class C Non-Voting, `BRK-A` vs. `BRK-B`, `NWSA`/`NWS`, `FOXA`/`FOX`, `UAA`/`UA`, `ZG`/`Z`, `LEN`/`LEN-B`, `BF-A`/`BF-B`, `HEI`/`HEI-A`) surface all active share classes side by side instead of silently collapsing to one symbol.
 - **Direct Ticker Bypass:** Enter exact tickers directly (e.g., `MSFT`, `TCS.NS`, `VOD.L`, `005930.KS`) without extra clicks.
 - **Duplicate & Overlap Safeguards:** Re-adding an existing ticker warns the user and offers **Update / Sum Shares** instead of duplicating rows; holding two share classes of the same issuer triggers a high-correlation covariance-conditioning note.
-- Indices (e.g., `^GSPC`) are explicitly rejected as purchasable holdings.
+- `src/charts.py` formats slippage ticks to 2 decimal places (`0.05%`, `0.06%`), staggers labels vertically near `x = 0` to prevent overlap, shows the 5-day dashed limit when `max_days >= 1.0`, and auto-scales the x-axis for sub-0.5d portfolios.
 
 ### 2.2 Online-Only Market Data, FX Alignment & Caching
 - **Zero Fake Fallbacks:** Operates on live, in-memory data retrieved from Yahoo Finance. Network timeouts, rate limits, missing tickers, and calendar gaps surface clear diagnostic messages with retry controls.
@@ -87,7 +87,7 @@ Risk-Ghost-Stock-Analyzer/
 │   └── portfolio_manager.py            # Multi-currency normalization & diagnostic orchestrator
 └── tests/
     ├── __init__.py
-    ├── test_project.py                 # 30 offline unit tests (math, CCD, ADV cap, zero-lookahead)
+    ├── test_project.py                 # 34 offline unit tests (math, CCD, ADV cap, Health Score, zero-lookahead)
     └── test_smoke.py                   # 3 optional live network smoke tests
 ```
 
@@ -150,9 +150,15 @@ $$
 u_i = \min\left(w_{\max},\; \frac{0.20 \cdot \text{ADV}_{30, i} \cdot d_{\max} \cdot P_i}{V}\right)
 $$
 
-### 3.5 Tail Risk, Ratios & Monte Carlo
+### 3.5 Tail Risk, Ratios, Health Score & Monte Carlo
 - **Historical VaR / CVaR (95%, 1-day):** Non-negative loss percentages; CVaR averages tail returns at or below the 5th-percentile cutoff (`CVaR₉₅ >= VaR₉₅ >= 0`). Parametric Normal VaR is computed alongside.
 - **Annualized Ratios (252 trading days):** Currency-matched Sharpe, Sortino (downside deviation vs. daily `r_f`), and Calmar ratios.
+- **Composite 0–100 Health Score (`calculate_portfolio_health_score`):**
+  - *Concentration (0–25):* Scale-invariant Risk-Based Effective N (`n_eff = 1 / sum(rc_norm^2)`), normalized diversification ratio `div_ratio = (n_eff - 1) / (N - 1)` for `N >= 2`, scored as `25 * (div_ratio ** 1.5)`.
+  - *Liquidity (0–25):* `15 * max(0, 1 - max_days_to_exit / 10) + 10 * max(0, 1 - max_slippage_pct / 2)` (using `floor_to_one_day=False`).
+  - *Tail Risk (0–25):* Linear decay on daily 95% CVaR from `25` pts (`<= 1.0%`) to `0` pts (`>= 5.0%`).
+  - *Efficiency (0–25):* Piecewise linear Sharpe mapping (`-0.5 → 0`, `0.0 → 8`, `1.0 → 18`, `>= 2.0 → 25`).
+  - *Hard-Limit Rating Gate:* Caps score at `<= 34.9` (`High Risk`) if `n_eff < 1.5`, `CVaR95 >= 5.0%`, or `max_days_to_exit >= 10.0`; caps at `<= 54.9` (no better than `Fragile`) if `(N >= 4 and top2_rc_pct >= 75%)`, `Sharpe < 0`, or `max_days_to_exit >= 5.0`. Otherwise: `>= 75` `Resilient`, `55–74.9` `Moderate`, `35–54.9` `Fragile`, `< 35` `High Risk`.
 - **Monte Carlo Simulation:** 1,000 correlated 60-day paths via Cholesky factorization $L = \mathrm{chol}(\mathbf{\Sigma}_{\text{PSD}})$ with spectral clipping $\max(\lambda_i, 10^{-8})$ for robustness.
 
 ---
@@ -205,7 +211,7 @@ python experiments/run_paper_experiments.py
 ```
 
 ### 5.5 Automated Testing & Static Checks
-Run the offline test suite (30 unit tests, 0 network dependencies):
+Run the offline test suite (34 unit tests, 0 network dependencies):
 ```bash
 pytest -v
 ```
@@ -235,12 +241,12 @@ RUN_ONLINE_SMOKE=1 pytest tests/test_smoke.py -v
 - Liquidity ADV automatically uses the trailing 30 trading days.
 
 #### Step 3 — Review Health Score, Tail Risk & Concentration
-- Inspect the **0–100 Composite Health Score** and its 4 sub-score bars (`Concentration`, `Liquidity`, `Tail Risk`, `Efficiency`).
+- Inspect the **0–100 Composite Health Score** (`Resilient`, `Moderate`, `Fragile`, or `High Risk`) and its 4 sub-score bars (`Concentration`, `Liquidity`, `Tail Risk`, `Efficiency`).
 - Check **Total Valuation**, **Annualized Volatility**, **Top 2 Risk Concentration**, **Liquidity Profile**, **95% Historical VaR / CVaR**, and currency-matched **Sharpe / Sortino Ratios**.
 
-#### Step 4 — Compare Risk Attribution, Drawdowns & Solvers
-- Analyze the **Capital Weight % vs. True Risk Contribution %** bar chart, **Correlation Matrix**, **Historical Drawdown** trajectories, and **Liquidity Matrix**.
-- Review the side-by-side **Risk Parity Solver Comparison** table (`Current Wt %` vs. `1-Step Heuristic %` vs. `Exact CCD %` vs. `Liquidity-Constrained RP %`).
+#### Step 4 — Compare Risk Attribution, Drawdowns & Actions
+- Analyze the **Capital Weight % vs. True Risk Contribution %** bar chart, **Correlation Matrix**, **Historical Drawdown** trajectories, and **Liquidity Matrix** (2-decimal slippage ticks and auto-scaled sub-0.5d x-axis).
+- Review the plain-English **Risk Parity Solver Comparison** table (`Current Money %`, `Current Risk %`, `Suggested Target %`, and `Action`: `Trim`, `Add`, or `Hold`), and optionally expand **View Technical Solver Comparison** to inspect 1-Step Heuristic vs. Exact CCD vs. Constrained RP side by side.
 - Download the full diagnostic table as CSV.
 
 #### Step 5 — Explore Monte Carlo, Discovery & Methodology

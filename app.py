@@ -1858,35 +1858,43 @@ elif selected_view == "Methodology & Disclosures":
         Portfolio volatility $\\sigma_p = \\sqrt{W^T \\Sigma W}$ is linearly homogeneous of degree 1.
         By Euler's theorem:
         $$\\sigma_p(W) = \\sum_{i=1}^n w_i \\frac{\\partial \\sigma_p}{\\partial w_i}$$
-        
+
         The marginal risk contribution (MRC) is:
         $$\\text{MRC}_i = \\frac{(\\Sigma W)_i}{\\sigma_p}$$
-        
+
         Component risk contribution ($CRC_i = w_i \\cdot \\text{MRC}_i$) reconciles exactly to total portfolio volatility:
         $$\\sum_{i=1}^n CRC_i = \\sigma_p$$
-        
+
         Percentage risk contribution is defined as:
-        $$RC_{\\%, i} = \\frac{w_i (\\Sigma W)_i}{\\sigma_p^2} \\times 100\\%$$
+        $$RC_i = \\frac{w_i (\\Sigma W)_i}{\\sigma_p^2} \\times 100$$
 
         ### 2. Market Impact & Liquidity Model
         - **Days to Liquidate (trailing 30-day ADV window):** Preserves fractional trading days by default (`floor_to_one_day=False`):
-          $$\\text{Days to Exit} = \\frac{\\text{Shares}}{0.20 \\times \\text{ADV}_{30}}$$
-        - **Expected Slippage:** Modeled using the Almgren-Chriss square-root impact heuristic with a 5 basis point baseline retail spread:
-          $$\\text{Slippage \\%} = 0.05 + 0.5 \\times \\sigma_{\\text{daily}, \\%} \\times \\sqrt{\\frac{\\text{Shares}}{\\text{ADV}_{30}}}$$
+          $$\\text{Days to Exit}_i = \\frac{\\text{Shares}_i}{0.20 \\times \\text{ADV}_{30, i}}$$
+        - **Expected Slippage (in percentage points):** Modeled using the Almgren-Chriss square-root impact heuristic with a 5 basis point baseline retail spread:
+          $$\\text{Slippage}_i = 0.05 + 0.5 \\times \\sigma_i \\times \\sqrt{\\frac{\\text{Shares}_i}{\\text{ADV}_{30, i}}}$$
           *Disclosure:* This slippage metric is an educational heuristic model, not a guaranteed broker execution quote.
 
         ### 3. Risk Parity Solvers & Tail Risk
-        - **1-Step Heuristic (`rebalance_heuristic_1step`):** Uses damped square-root scaling `clip(sqrt(target_rc / rc_i), 0.5, 2.0)` (neutral `1.0` for `rc_i <= 0`, capped `1.5` for `0 < rc_i < 1%`), projected onto `[min_weight, max_weight]`.
-        - **Exact Unconstrained Risk Parity (`solve_risk_parity_ccd`):** Spinu (2013) Cyclical Coordinate Descent solving $0.5 x^T \\Sigma x - \\sum_i b_i \\ln(x_i)$, normalized as $w = x / \\sum x$.
-        - **Liquidity-Constrained Risk Parity (`solve_liquidity_constrained_risk_parity`):** SLSQP optimization minimizing $\\sum_i (RC_{\\%, i} - b_i \\cdot 100)^2$ subject to $0 \\le w_i \\le u_i$ where $u_i = \\min(\\text{max\\_weight}, \\frac{0.20 \\cdot \\text{ADV}_i \\cdot d_{\\max} \\cdot P_i}{V})$.
+        - **1-Step Heuristic (`rebalance_heuristic_1step`):** Uses damped square-root scaling `clip(sqrt(target_rc / rc_i), 0.5, 2.0)` (neutral `1.0` for `rc_i <= 0`, capped `1.5` for `0 < rc_i < 1`), projected onto `[min_weight, max_weight]`.
+        - **Exact Unconstrained Risk Parity (`solve_risk_parity_ccd`):** Spinu (2013) Cyclical Coordinate Descent solving $\\frac{1}{2} x^T \\Sigma x - \\sum_i b_i \\ln(x_i)$, normalized as $w = x / \\sum_j x_j$.
+        - **Liquidity-Constrained Risk Parity (`solve_liquidity_constrained_risk_parity`):** SLSQP optimization minimizing $\\sum_i (RC_i - 100 b_i)^2$ subject to $\\sum_i w_i = 1$ and $0 \\le w_i \\le u_i$, where:
+          $$u_i = \\min\\left(w_{\\max},\\; \\frac{0.20 \\cdot \\text{ADV}_{30, i} \\cdot d_{\\max} \\cdot P_i}{V}\\right)$$
         - **Tail Risk & Efficiency:** Historical 95% VaR/CVaR, Parametric Normal VaR, and annualized Sharpe/Sortino ratios using currency-matched risk-free rates.
 
-        ### 4. International FX Conversion & Subunits
+        ### 4. Composite Portfolio Health Score (Heuristic)
+        - **Concentration (0–25 pts):** Scale-invariant Risk-Based Effective N (`n_eff = 1 / sum(rc_norm^2)`), normalized diversification ratio `div_ratio = (n_eff - 1) / (N - 1)`, scored as `25 * (div_ratio ** 1.5)`.
+        - **Liquidity (0–25 pts):** `15 * max(0, 1 - max_days_to_exit / 10) + 10 * max(0, 1 - max_slippage_pct / 2)`.
+        - **Tail Risk (0–25 pts):** Linear decay on daily 95% CVaR from `25` pts (`<= 1.0%`) to `0` pts (`>= 5.0%`).
+        - **Efficiency (0–25 pts):** Piecewise linear annualized Sharpe mapping (`-0.5 -> 0`, `0.0 -> 8`, `1.0 -> 18`, `>= 2.0 -> 25`).
+        - **Hard-Limit Rating Gate:** Caps score at `<= 34.9` (`High Risk`) when `n_eff < 1.5`, `CVaR95 >= 5.0%`, or `max_days_to_exit >= 10.0`; caps at `<= 54.9` (no better than `Fragile`) when `(N >= 4 and top2_rc_pct >= 75%)`, `Sharpe < 0`, or `max_days_to_exit >= 5.0`.
+
+        ### 5. International FX Conversion & Subunits
         - Multi-currency portfolios convert historical prices into the user-selected reporting currency using daily exchange rate series from Yahoo Finance.
         - London Stock Exchange securities quoted in pence (`GBp` / `GBX`) are normalized to pounds (`GBP`) by dividing by 100.
         - Trading calendars are synchronized via bounded forward-filling (up to 2 trading days) to accommodate regional market holidays.
 
-        ### 5. Data Provider & Terms Disclosure
+        ### 6. Data Provider & Terms Disclosure
         - **Provider:** Market data is retrieved via the open-source `yfinance` library.
         - **Unofficial Status:** `yfinance` is an unofficial community library and is neither affiliated with nor endorsed by Yahoo Inc.
         - **Usage Terms:** Open-source licensing of the software does not grant unrestricted redistribution rights to underlying financial data. Historical quotes are intended strictly for personal research, diagnostic analysis, and computer science educational purposes.
