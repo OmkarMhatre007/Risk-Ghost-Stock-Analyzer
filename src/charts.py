@@ -319,58 +319,96 @@ def plot_monte_carlo(mc_results: dict[str, Any], currency: str = "USD") -> Figur
 def plot_liquidity_matrix(holdings: list[HoldingItem]) -> Figure:
     """
     Visualizes days to exit against estimated slippage % on deep-dark card background.
-    Includes smart staggered annotation offsets to prevent label collision on overlapping liquid positions.
+    Formats y-axis slippage to 2 decimal places, auto-scales the x-axis for sub-0.5d
+    portfolios, and enforces vertical label spacing to prevent overlap near x = 0.
     """
     fig, ax = create_figure(figsize=(9, 4.2))
 
-    days = [h.days_to_exit for h in holdings]
-    slippage = [h.slippage_pct for h in holdings]
+    days = [float(h.days_to_exit) for h in holdings]
+    slippage = [float(h.slippage_pct) for h in holdings]
     tickers = [h.ticker for h in holdings]
+
+    max_days = max(days) if days else 0.0
+    min_days = min(days) if days else 0.0
+    min_slip = min(slippage) if slippage else 0.0
+    max_slip = max(slippage) if slippage else 0.1
 
     colors = [APPLE_CORAL if (d >= 5.0 or s >= 3.0) else APPLE_CYAN for d, s in zip(days, slippage, strict=True)]
 
-    ax.scatter(days, slippage, color=colors, s=140, alpha=0.9, edgecolors="#ffffff", linewidth=0.6)
+    ax.scatter(days, slippage, color=colors, s=140, alpha=0.9, edgecolors="#ffffff", linewidth=0.6, zorder=3)
 
-    # 5-day warning threshold line
-    ax.axvline(5.0, color=APPLE_ORANGE, linestyle=":", alpha=0.5, label="5-Day Participation Limit")
+    # Auto-scale x-axis: show 5-day dashed line only when max_days >= 1.0
+    if max_days >= 1.0:
+        ax.axvline(5.0, color=APPLE_ORANGE, linestyle="--", alpha=0.65, label="5-Day Participation Limit", zorder=2)
+        x_right = max(5.5, max_days * 1.15)
+        x_left = min(0.0, min_days) - x_right * 0.03
+    elif max_days < 0.5:
+        x_right = max(0.05, max_days * 1.35)
+        x_left = -x_right * 0.06
+    else:
+        x_right = max(1.0, max_days * 1.25)
+        x_left = -x_right * 0.05
 
-    # Group overlapping points to stagger text annotations
-    cluster_counts: dict[tuple[int, int], int] = {}
-    stagger_offsets = [
-        (6, 2),
-        (6, -14),
-        (6, 18),
-        (6, -28),
-        (24, 4),
-        (24, -12),
-        (24, 20),
-        (24, -26),
-    ]
+    x_span = max(x_right - x_left, 1e-4)
 
-    for i, txt in enumerate(tickers):
-        # Quantize coordinates to identify overlapping clusters
-        coord_key = (int(round(days[i] * 10)), int(round(slippage[i] * 20)))
-        idx_in_cluster = cluster_counts.get(coord_key, 0)
-        cluster_counts[coord_key] = idx_in_cluster + 1
+    # Add generous y-padding so staggered labels near top/bottom never clip
+    y_raw_span = max(max_slip - min_slip, 0.02)
+    y_bottom = max(0.0, min_slip - y_raw_span * 0.25)
+    y_top = max_slip + y_raw_span * 0.35
+    y_span = max(y_top - y_bottom, 0.03)
 
-        ox, oy = stagger_offsets[idx_in_cluster % len(stagger_offsets)]
+    # Place labels with greedy vertical separation for points clustered in x
+    order = sorted(range(len(tickers)), key=lambda idx: (slippage[idx], days[idx]))
+    placed_xy: list[tuple[float, float]] = []
+    min_dy = y_span * 0.11
+    x_cluster_thresh = x_span * 0.14
 
+    for rank, i in enumerate(order):
+        px, py = days[i], slippage[i]
+        ly = py
+        for prev_x, prev_y in placed_xy:
+            if abs(px - prev_x) < x_cluster_thresh and abs(ly - prev_y) < min_dy:
+                ly = prev_y + min_dy
+        # Keep label inside plot bounds; if pushed above y_top, nudge slightly right
+        lx = px + x_span * (0.025 if rank % 2 == 0 else 0.045)
+        if ly > y_top - y_span * 0.05:
+            ly = max(y_bottom + y_span * 0.05, py - min_dy)
+        placed_xy.append((px, ly))
+
+        needs_leader = abs(ly - py) > y_span * 0.02
         ax.annotate(
-            f" {txt}",
-            (days[i], slippage[i]),
-            fontsize=9.0,
+            tickers[i],
+            xy=(px, py),
+            xytext=(lx, ly),
+            fontsize=8.8,
             fontweight="bold",
             color=APPLE_TEXT,
-            xytext=(ox, oy),
-            textcoords="offset points",
-            arrowprops=dict(arrowstyle="-", color=APPLE_MUTED, lw=0.6, alpha=0.5) if idx_in_cluster > 0 else None,
+            va="center",
+            ha="left",
+            arrowprops=dict(arrowstyle="-", color=APPLE_MUTED, lw=0.7, alpha=0.6) if needs_leader else None,
+            zorder=4,
         )
 
     ax.set_xlabel("Days to Liquidate (20% ADV Limit)", fontsize=10, color=APPLE_MUTED, labelpad=8)
     ax.set_ylabel("Expected Slippage (%)", fontsize=10, color=APPLE_MUTED, labelpad=8)
-    ax.yaxis.set_major_formatter(ticker.PercentFormatter(xmax=100, decimals=1))
-    ax.set_xlim(left=max(0.0, min(days) * 0.8 - 0.1))
+    ax.yaxis.set_major_locator(ticker.MaxNLocator(nbins=5, steps=[1, 2, 5, 10]))
+    ax.yaxis.set_major_formatter(ticker.PercentFormatter(xmax=100, decimals=2))
+    ax.set_xlim(left=x_left, right=x_right)
+    ax.set_ylim(bottom=y_bottom, top=y_top)
     ax.grid(True, linestyle="--", alpha=0.2, color=APPLE_BORDER)
-    ax.legend(frameon=False, loc="upper right", fontsize=8.5, labelcolor=APPLE_TEXT)
+    if max_days >= 1.0:
+        ax.legend(frameon=False, loc="upper right", fontsize=8.5, labelcolor=APPLE_TEXT)
+    else:
+        ax.text(
+            0.98,
+            0.95,
+            "All holdings exit well under the 5-day limit",
+            transform=ax.transAxes,
+            ha="right",
+            va="top",
+            fontsize=8.2,
+            color=APPLE_GREEN,
+            fontweight="bold",
+        )
     fig.tight_layout()
     return fig

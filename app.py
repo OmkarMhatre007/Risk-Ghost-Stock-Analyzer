@@ -1659,7 +1659,17 @@ if selected_view == "Portfolio Diagnostic":
                 fig_liq = plot_liquidity_matrix(analysis_result.holdings)
                 st.pyplot(fig_liq)
                 plt.close(fig_liq)
-                st.caption("Based on institutional 20% ADV execution heuristic. Slippage includes a 0.05% (5 bps) baseline retail spread assumption for liquid equities, not zero market impact.")
+                max_exit_days_chart = max((h.days_to_exit for h in analysis_result.holdings), default=0.0)
+                if max_exit_days_chart < 0.5:
+                    st.caption(
+                        "All holdings exit well under the 5-day limit. "
+                        "Based on institutional 20% ADV execution heuristic (with a 0.05% baseline retail spread)."
+                    )
+                else:
+                    st.caption(
+                        "Based on institutional 20% ADV execution heuristic. "
+                        "Slippage includes a 0.05% (5 bps) baseline retail spread assumption for liquid equities, not zero market impact."
+                    )
 
             with col_rb:
                 st.markdown("<div class='section-title'><span class='gradient-mint'>Risk Parity</span> Solver Comparison</div>", unsafe_allow_html=True)
